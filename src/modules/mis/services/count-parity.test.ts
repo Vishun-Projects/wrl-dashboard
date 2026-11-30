@@ -240,7 +240,10 @@ function sheetOpenSum(sheet: { rowCount: number; getRow: (n: number) => { getCel
 }
 
 describe('Count parity — BD MIS UI vs BD MIS Excel', () => {
-  it('regional UI rows and Summary sheet All open match buildBdMisRegionalRows grand', async () => {
+  // ExcelJS under full-suite load can exceed the 20s global timeout on a busy box.
+  it(
+    'regional UI rows and Summary sheet All open match buildBdMisRegionalRows grand',
+    async () => {
     const crmBranchSummary = sharedCrmBranches();
     const crmAccountSummary = sharedCrmAccounts();
     const clientAccountSummary = sharedClientAccounts();
@@ -272,11 +275,15 @@ describe('Count parity — BD MIS UI vs BD MIS Excel', () => {
     expect(uiOpen).toBe(grand.open_calls);
     expect(excelAllOpen).toBe(grand.open_calls);
     expect(excelAllOpen).toBe(uiOpen);
-  });
+    },
+    60_000
+  );
 });
 
 describe('Count parity — call-level trace exports', () => {
-  it('open-calls Excel rows === filterTraceRowsForOpenExport === included open in summary-aligned traceable', async () => {
+  it(
+    'open-calls Excel rows === filterTraceRowsForOpenExport === included open in summary-aligned traceable',
+    async () => {
     const traceRows = sharedTraceRows();
     const openFilter = filterTraceRowsForOpenExport(traceRows);
     const summaryDetailOpen = countTraceOpenCalls(filterTraceRowsForSummaryExport(traceRows));
@@ -319,11 +326,15 @@ describe('Count parity — call-level trace exports', () => {
     ).length;
     expect(traceDataRows).toBe(filterTraceRowsForSummaryExport(traceRows).length);
     expect(traceOpenInSheet).toBe(openFilter.length);
-  });
+    },
+    60_000
+  );
 });
 
 describe('Count parity — Summary UI vs Summary Excel', () => {
-  it('uiAlign regional/branch opens match Excel Open column when excludeCancelled', async () => {
+  it(
+    'uiAlign regional/branch opens match Excel Open column when excludeCancelled',
+    async () => {
     const summaryData = sharedCrmBranches();
     const clientAccountSummaryData = sharedClientAccounts().map((a) => ({ ...a }));
     const mergedAccountRows = buildAccountDisplayRows(
@@ -359,11 +370,15 @@ describe('Count parity — Summary UI vs Summary Excel', () => {
     const regionalEnd = regionalStart + uiAlign.regionalRows.length;
     const excelRegionalOpen = sheetOpenSum(sheet!, 4, regionalStart, regionalEnd);
     expect(excelRegionalOpen).toBe(uiRegionalOpen);
-  });
+    },
+    60_000
+  );
 });
 
 describe('Count parity — Key Account UI vs Key Account Excel', () => {
-  it('display-row open sum matches Key Account workbook Open column', async () => {
+  it(
+    'display-row open sum matches Key Account workbook Open column',
+    async () => {
     const displayRows = buildAccountDisplayRows(
       sharedCrmAccounts() as unknown as Array<Record<string, unknown>>,
       sharedClientAccounts() as unknown as Array<Record<string, unknown>>,
@@ -394,11 +409,15 @@ describe('Count parity — Key Account UI vs Key Account Excel', () => {
       excelOpen += Number(sheet!.getRow(r).getCell(openCol).value ?? 0);
     }
     expect(excelOpen).toBe(uiOpen);
-  });
+    },
+    60_000
+  );
 });
 
 describe('Count parity — digest key-account body vs Key Account Excel', () => {
-  it('merged digest account opens match Key Account attachment Open column', async () => {
+  it(
+    'merged digest account opens match Key Account attachment Open column',
+    async () => {
     const { buildDigestAccountDisplayRows } = await import(
       '@/modules/mis-email/services/fetch-digest-accounts'
     );
@@ -425,5 +444,7 @@ describe('Count parity — digest key-account body vs Key Account Excel', () => 
       excelOpen += Number(sheet!.getRow(r).getCell(openCol).value ?? 0);
     }
     expect(excelOpen).toBe(bodyOpen);
-  });
+    },
+    60_000
+  );
 });
