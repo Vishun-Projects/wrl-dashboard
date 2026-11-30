@@ -1,6 +1,5 @@
 import { postQuery } from '@/lib/db/proxy';
 import { withAppClient } from '@/lib/read-model/db';
-import { lookupPlantMeta } from '@/modules/spare-loan-check';
 import {
   formatSpareStockPlantLabel,
   formatSpareStockSupplierLabel,
@@ -42,11 +41,13 @@ export function isPlantInScope(plant: string, allowedPlants: string[] | null): b
   return allowedPlants.some((p) => p === plant.trim());
 }
 
+/**
+ * SAP plant labels. dim_offices has no plant-code column — show the code only
+ * (no CRM / no invented join). Names can come later from a real plant dim.
+ */
 export async function spareStockPlantLabels(codes: string[]): Promise<Map<string, string>> {
   const unique = [...new Set(codes.map((c) => c.trim()).filter(Boolean))];
-  if (unique.length === 0) return new Map();
-  const meta = await lookupPlantMeta(unique);
-  return new Map(unique.map((c) => [c, formatSpareStockPlantLabel(c, meta.get(c)?.plantName)]));
+  return new Map(unique.map((c) => [c, formatSpareStockPlantLabel(c, null)]));
 }
 
 /** SAP supplier / vendor code → "code — company" from dim_offices. */

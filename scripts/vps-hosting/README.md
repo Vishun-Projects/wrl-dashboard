@@ -85,23 +85,19 @@ npm run dev   # login, reports, sync
 
 Create `profiles` storage bucket in Supabase Studio if avatar uploads fail.
 
-## CRM sync worker (always on, every 3 minutes)
+## CRM sync (once at 08:00 IST — no 3-min daemon)
 
-Keeps Postgres read-model in sync with Western CRM while the app is not open.
+Daytime CRM pulls run once via `morning-cancelled-compressor-sync.sh` (TE / Athena / ARCP / mirror / defective / cancelled / barcodes). Calls stay midnight-only. The `fast-close-sync-worker` systemd unit stays **disabled**.
 
 **Layout (git-SHA releases):** `/opt/fast-close-app/current` → `releases/<sha>`; env/logs/node_modules live in `shared/`. Last 5 SHAs listed in `release-history`.
 
-**One-time setup from Git Bash** (uses `.env.vps-setup`):
+**Install / refresh morning cron + stop daemon** (uses `.env.vps-setup`):
 
 ```bash
-npm run sync-worker:setup:vps
+npm run sync-worker:install-morning-cancelled-compressor-cron:vps
 ```
 
-Then on the VPS, edit `/opt/fast-close-app/shared/.env.sync-worker`:
-
-- `DATABASE_URL` — direct Postgres (`127.0.0.1:5432` on VPS)
-- `SYNC_WORKER_ENABLED=true`
-- `SYNC_INTERVAL_MS=180000` (3 minutes, default)
+Escape hatch (not recommended): set `SYNC_DAEMON_LOOP_ENABLED=true` and `systemctl enable --now fast-close-sync-worker`.
 
 **Ship / roll back from your PC:**
 

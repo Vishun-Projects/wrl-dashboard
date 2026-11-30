@@ -1,24 +1,27 @@
 # Sync (CRM → Postgres)
 
-## Continuous sync (recommended for local / dedicated host)
+## Production schedule (VPS)
 
-Run the daemon in a terminal (calls + ARCP incremental on an interval):
+| When | What |
+|------|------|
+| **08:00 IST** | `morning-cancelled-compressor-sync.sh` — TE / Athena / ARCP / mirror / defective / cancelled / barcodes |
+| **00:00 IST** | `midnight-calls-sync.sh` — calls hot + YTD catch-up / pipeline / reconciles |
+| **02:30 IST** | optional nightly timer (Athena / attendance / …) |
+
+The every-3-min `fast-close-sync-worker` systemd unit is **disabled**. Escape hatch only: `SYNC_DAEMON_LOOP_ENABLED=true` + `systemctl enable --now fast-close-sync-worker`.
+
+Install / refresh:
 
 ```bash
-npm run sync-worker:daemon
+npm run sync-worker:install-morning-cancelled-compressor-cron:vps
 ```
-
-Defaults: every `SYNC_INTERVAL_MS` (180000 ms). Each run:
-
-1. **Editedon delta** — `ISNULL(editedon, addedon) >= watermark`; each fetched row is **fully upserted** into `calls_latest_hot` (status + all mapped fields).
-2. **Pipeline reconcile** — re-checks open/assigned hot rows against live CRM by TRN.
-3. **Editedon day catch-up** — one calendar day of `editedon BETWEEN day..day AND addedon <> editedon` (rotating YTD replay for missed status changes).
 
 Requires:
 
 ```bash
 SYNC_WORKER_ENABLED=true
-SYNC_ARCP_ENABLED=true   # ARCP lines + rate card in the same 3-min loop
+SYNC_DAEMON_LOOP_ENABLED=false
+SYNC_ARCP_ENABLED=true
 DATABASE_URL=postgresql://...@api.wrl-fsm.cloud:5432/postgres   # direct :5432 (not pooler)
 ```
 
@@ -38,13 +41,9 @@ The browser **does not** auto-sync anymore (`PostgresAutoSync` was removed). Use
 
 ## Production sync model (MIS / dashboard)
 
-**Use incremental `editedon` sync only** — the 3-minute VPS daemon (`fast-close-sync-worker`):
+**Calls:** midnight `midnight-calls-sync.sh` (incremental `editedon` + pipeline / catch-up). Not daytime.
 
-1. **`editedon >= watermark`** — pulls CRM rows changed since last sync (edits on `editedon` when `addedon <> editedon`).
-2. **Pipeline reconcile** — open/assigned TRNs re-checked by ID when hot row is stale vs CRM.
-3. **Editedon day catch-up** — replays `editedon` calendar days with `addedon <> editedon` (fixes rows already behind the watermark).
-
-This is what produced **~8,774 open** aligned with Excel **8,773** before any bulk jobs ran: hot table + editedon deltas, not a full-table refresh.
+**Other CRM mirrors:** once at **08:00 IST** morning cron (not a 3-min loop).
 
 **Do not use for routine MIS close:**
 
@@ -90,8 +89,9 @@ See `package.json` for all `sync-worker:*` commands.
 | Variable | Purpose |
 |----------|---------|
 | `SYNC_WORKER_ENABLED` | Must be `true` for worker commands |
-| `SYNC_ARCP_ENABLED` | ARCP in daemon / nightly / API sync |
-| `SYNC_INTERVAL_MS` | Daemon interval (default 180000) |
+| `SYNC_DAEMON_LOOP_ENABLED` | Restore every-N-min daemon (default off — morning cron) |
+| `SYNC_ARCP_ENABLED` | ARCP in morning cron / nightly / API sync |
+| `SYNC_INTERVAL_MS` | Daemon interval if loop re-enabled (default 180000) |
 | `SYNC_PIPELINE_RECONCILE_ENABLED` | Re-check open/assigned hot rows each incremental (default on) |
 | `SYNC_PIPELINE_RECONCILE_BATCH` | Pipeline TRNs checked per incremental run (default 400) |
 | `SYNC_EDITEDON_CATCHUP_ENABLED` | Replay editedon day windows each incremental (default on) |

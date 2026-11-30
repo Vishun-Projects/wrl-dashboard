@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS mb51_aging_rows (
   movement_type         text NOT NULL DEFAULT '',
   movement_type_text    text NOT NULL DEFAULT '',
   item_text             text NOT NULL DEFAULT '',
+  storage_location      text NOT NULL DEFAULT '',
   seq_order             integer NOT NULL DEFAULT 0
 );
 
@@ -79,6 +80,25 @@ CREATE INDEX IF NOT EXISTS idx_mb51_aging_rows_date
 CREATE INDEX IF NOT EXISTS idx_mb51_aging_rows_sap_call_docs
   ON mb51_aging_rows (import_id, movement_type, material)
   WHERE btrim(item_text) <> '';
+
+-- Spare Stock clean view: latest import + blank Storage Location.
+CREATE INDEX IF NOT EXISTS idx_mb51_aging_rows_spare_blank_sloc
+  ON mb51_aging_rows (import_id, movement_type, posting_date)
+  WHERE btrim(COALESCE(storage_location, '')) = '';
+
+-- Spare Stock filter dropdowns (DISTINCT plant/vendor/material/uom for blank SLOC).
+CREATE INDEX IF NOT EXISTS idx_mb51_aging_rows_spare_opts_plant
+  ON mb51_aging_rows (import_id, plant)
+  WHERE btrim(COALESCE(storage_location, '')) = '';
+CREATE INDEX IF NOT EXISTS idx_mb51_aging_rows_spare_opts_vendor
+  ON mb51_aging_rows (import_id, vendor)
+  WHERE btrim(COALESCE(storage_location, '')) = '';
+CREATE INDEX IF NOT EXISTS idx_mb51_aging_rows_spare_opts_material
+  ON mb51_aging_rows (import_id, material)
+  WHERE btrim(COALESCE(storage_location, '')) = '';
+CREATE INDEX IF NOT EXISTS idx_mb51_aging_rows_spare_opts_uom
+  ON mb51_aging_rows (import_id, uom)
+  WHERE btrim(COALESCE(storage_location, '')) = '';
 
 COMMENT ON TABLE mb51_aging_rows IS
   'MB51 movement records for FIFO aging calculation.';

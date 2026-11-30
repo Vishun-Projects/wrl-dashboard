@@ -67,16 +67,32 @@ EOF
 # --- collect signals ---
 reasons=()
 active="$(systemctl is-active "$UNIT" 2>/dev/null || echo unknown)"
+enabled="$(systemctl is-enabled "$UNIT" 2>/dev/null || echo unknown)"
 active_state="$(systemctl show "$UNIT" -p ActiveState --value 2>/dev/null || echo unknown)"
 sub_state="$(systemctl show "$UNIT" -p SubState --value 2>/dev/null || echo unknown)"
 nrestarts="$(systemctl show "$UNIT" -p NRestarts --value 2>/dev/null || echo 0)"
 result="$(systemctl show "$UNIT" -p Result --value 2>/dev/null || echo unknown)"
 
-if [[ "$active" != "active" ]]; then
-  reasons+=("The background sync service is not running normally (status: ${active}).")
+# Daytime 3-min loop retired → unit should stay disabled (08:00 morning cron instead).
+daemon_loop="$(echo -n "${SYNC_DAEMON_LOOP_ENABLED:-false}" | tr -d '\r' | xargs || true)"
+morning_only=0
+if [[ "$daemon_loop" != "true" ]]; then
+  morning_only=1
+  # Calls watermark advances at midnight only — allow ~26h before stale alert.
+  STALE_HOURS="${SYNC_WORKER_STALE_HOURS:-26}"
 fi
-if [[ "$active_state" == "activating" && "$sub_state" == "auto-restart" ]]; then
-  reasons+=("The sync service keeps crashing and restarting over and over.")
+
+if [[ "$morning_only" -eq 1 ]]; then
+  if [[ "$enabled" == "enabled" || "$active" == "active" ]]; then
+    reasons+=("The every-3-min sync daemon is still enabled/running (status: ${active}, enabled: ${enabled}). Stop it: systemctl disable --now ${UNIT}. Jobs run once at 08:00 IST.")
+  fi
+else
+  if [[ "$active" != "active" ]]; then
+    reasons+=("The background sync service is not running normally (status: ${active}).")
+  fi
+  if [[ "$active_state" == "activating" && "$sub_state" == "auto-restart" ]]; then
+    reasons+=("The sync service keeps crashing and restarting over and over.")
+  fi
 fi
 
 # Watermark / last_run from sync_state (optional — skip if DB unreachable)
@@ -113,7 +129,9 @@ fi
 read_state
 
 if [[ "${#reasons[@]}" -eq 0 ]]; then
-  echo "[${STAMP}] OK — ${UNIT} active=${active} NRestarts=${nrestarts} watermark=${last_editedon:-n/a}"
+  mode="morning-cron"
+  [[ "$morning_only" -eq 1 ]] || mode="daemon-loop"
+  echo "[${STAMP}] OK — mode=${mode} ${UNIT} active=${active} enabled=${enabled} NRestarts=${nrestarts} watermark=${last_editedon:-n/a}"
   if [[ "$STATUS_WAS" == "fail" ]]; then
     body="Good news — the call sync service is healthy again.
 

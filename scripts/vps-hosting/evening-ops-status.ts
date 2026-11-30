@@ -701,7 +701,7 @@ export function formatEveningOpsStatusMail(params: {
   lines.push('──────────────');
   lines.push('• Calls → hot: 00:00 IST (through yesterday only)');
   lines.push('• Midnight CRM delta mail: 00:15 IST (always, even if sync failed)');
-  lines.push('• Sync daemon: every 3 min (calls OFF daytime)');
+  lines.push('• Daytime sync: 08:00 IST morning cron (3-min daemon OFF; calls midnight)');
   lines.push('• SAP inbound: mis@mail.wrl-fsm.cloud → /home/mis/Maildir → extract → stock');
   lines.push('• This checklist: 16:00 IST → you only');
   lines.push('');

@@ -28,6 +28,7 @@ export const MB51_PACK_KEYS = [
   'mt',
   'mtx',
   'tx',
+  'sl',
 ] as const;
 
 export type Mb51PackKey = (typeof MB51_PACK_KEYS)[number];
@@ -63,6 +64,7 @@ export function unpackMb51Rows(packed: unknown): Mb51AgingMovement[] {
       mt: String(arr[10] ?? ''),
       mtx: String(arr[11] ?? ''),
       tx: String(arr[12] ?? ''),
+      sl: String(arr[13] ?? ''),
     };
     return row;
   });

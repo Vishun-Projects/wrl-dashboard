@@ -80,10 +80,10 @@ install_systemd_unit() {
   local service_name="fast-close-sync-worker"
   local unit="/etc/systemd/system/${service_name}.service"
 
-  echo "==> Installing systemd unit ${unit} (code=${code})"
+  echo "==> Installing systemd unit ${unit} (code=${code}) — DISABLED (morning cron owns daytime sync)"
   cat >"$unit" <<EOF
 [Unit]
-Description=Fast Close CRM read-model sync worker (incremental + pipeline reconcile + editedon catch-up every 3 min)
+Description=Fast Close CRM read-model sync worker (OPTIONAL — only if SYNC_DAEMON_LOOP_ENABLED=true; default is 08:00 IST morning cron)
 Documentation=file://${code}/docs/sync.md
 After=network-online.target docker.service
 Wants=network-online.target
@@ -95,7 +95,7 @@ Environment=SYNC_WORKER_INSTALL_ROOT=${code}
 EnvironmentFile=-${shared_env}
 EnvironmentFile=-${code}/.env.sync-worker
 ExecStart=${code}/scripts/vps-hosting/sync-worker-daemon.sh
-Restart=always
+Restart=on-failure
 RestartSec=30
 StandardOutput=append:${log_dir}/sync-worker.log
 StandardError=append:${log_dir}/sync-worker.log
@@ -106,9 +106,9 @@ EOF
 
   chmod 644 "$unit"
   systemctl daemon-reload
-  systemctl enable "${service_name}"
-  systemctl restart "${service_name}"
-  echo "    systemctl status ${service_name}"
+  # Daytime loop retired — keep unit installed for escape hatch, but stop+disable.
+  systemctl disable --now "${service_name}" 2>/dev/null || true
+  echo "    ${service_name} stopped+disabled (use 08:00 morning cron; enable only with SYNC_DAEMON_LOOP_ENABLED=true)"
   systemctl --no-pager --full status "${service_name}" || true
 }
 

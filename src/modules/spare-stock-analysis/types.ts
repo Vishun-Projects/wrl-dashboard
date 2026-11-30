@@ -100,9 +100,26 @@ export type SpareStockSummaryResponse = {
   kpis: SpareStockKpis;
   topConsumption: SpareStockPartRow[];
   byPlantMaterial: SpareStockPlantMaterialRow[];
+  /** Total plant+part groups (Balance table is paginated). */
+  byPlantMaterialTotal: number;
+  balancePage: number;
+  balancePageSize: number;
   byBranch: SpareStockBreakdownRow[];
   byFranchisee: SpareStockBreakdownRow[];
   lastImport: SpareStockLastImport | null;
+  /** Mapped blank-SLOC movement lines for latest import (movements tab total when unfiltered). */
+  mappedMovementCount: number;
+};
+
+/** Daily-aggregate rebuild progress (polled while All Time warms up). */
+export type SpareStockAggStatus = {
+  status: 'ready' | 'running' | 'idle' | 'error';
+  importId: string;
+  done: number;
+  total: number;
+  /** 0–100 */
+  percent: number;
+  label: string;
 };
 
 export type SpareStockRowsResponse = {

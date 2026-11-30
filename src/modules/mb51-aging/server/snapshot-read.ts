@@ -72,7 +72,7 @@ async function listImportsOn(
   );
 }
 
-async function resolveImportOn(
+export async function resolveImportOn(
   client: import('pg').PoolClient,
   importId?: string | null
 ): Promise<Mb51AgingImportMeta | null> {
@@ -959,13 +959,14 @@ export async function fetchMb51MovementsPage(opts: {
         movement_type: string;
         movement_type_text: string;
         item_text: string;
+        storage_location: string;
         seq_order: number;
       }>(
         useOffset
           ? `
         SELECT posting_date_serial, qty, material, material_description, material_group,
                uom, vendor, vendor_name, plant, material_document, movement_type,
-               movement_type_text, item_text, seq_order
+               movement_type_text, item_text, storage_location, seq_order
         FROM mb51_aging_rows
         WHERE ${where}
         ORDER BY seq_order ASC
@@ -974,7 +975,7 @@ export async function fetchMb51MovementsPage(opts: {
           : `
         SELECT posting_date_serial, qty, material, material_description, material_group,
                uom, vendor, vendor_name, plant, material_document, movement_type,
-               movement_type_text, item_text, seq_order
+               movement_type_text, item_text, storage_location, seq_order
         FROM mb51_aging_rows
         WHERE ${where}
           AND seq_order > $${p}
@@ -999,6 +1000,7 @@ export async function fetchMb51MovementsPage(opts: {
         mt: r.movement_type,
         mtx: r.movement_type_text,
         tx: r.item_text,
+        sl: r.storage_location,
       }));
 
       return {

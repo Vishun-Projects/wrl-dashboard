@@ -175,6 +175,7 @@ function createRowParser(sheetLabel: string): RowParser {
       mt: ix.mov >= 0 ? String(row[ix.mov] ?? '').trim() : '',
       mtx: ix.movt >= 0 ? String(row[ix.movt] ?? '').trim() : '',
       tx: ix.text >= 0 ? String(row[ix.text] ?? '').trim() : '',
+      sl: ix.sloc >= 0 ? String(row[ix.sloc] ?? '').trim() : '',
     });
     sheetRows++;
   }

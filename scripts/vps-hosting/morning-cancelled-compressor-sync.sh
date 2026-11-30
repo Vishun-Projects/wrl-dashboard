@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Once-daily 08:00 IST — cancelled register + compressor barcodes (not in 3-min daemon).
+# Once-daily 08:00 IST — all former 3-min daemon jobs (TE / Athena / ARCP / mirror / …).
+# Calls hot sync stays midnight-only (midnight-calls-sync.sh).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -48,7 +49,7 @@ load_env "${CODE_ROOT}/.env.sync-worker" \
   || load_env "${CODE_ROOT}/.env.local" \
   || true
 
-echo "=== morning-cancelled-compressor-sync $(TZ=Asia/Kolkata date -Iseconds) ==="
+echo "=== morning-sync $(TZ=Asia/Kolkata date -Iseconds) ==="
 
 # shellcheck source=vps-cron-gate.sh
 source "${SCRIPT_DIR}/vps-cron-gate.sh"
@@ -56,12 +57,37 @@ vps_cron_gate_allow morning_cancelled_compressor_sync || exit 0
 
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
-  echo "SKIP — previous morning cancelled/compressor sync still running"
+  echo "SKIP — previous morning sync still running"
   exit 0
 fi
 
-echo "--- cancelled-register ---"
-npm run sync-worker:cancelled-register-sync
-echo "--- compressor-barcodes ---"
-npm run sync-worker:compressor-barcodes
-echo "=== morning-cancelled-compressor-sync complete ==="
+failed=0
+run_step() {
+  local name="$1"
+  shift
+  echo "--- ${name} ---"
+  if "$@"; then
+    echo "OK ${name}"
+  else
+    echo "FAIL ${name} (exit $?)"
+    failed=1
+  fi
+}
+
+# Former 3-min daemon workload — once in the morning only.
+run_step transaction-entry npm run sync-worker:transaction-entry-incremental
+run_step athena-sync npm run sync-worker:athena-sync
+run_step calls-mirror npm run sync-worker:calls-mirror-incremental
+if [[ "${SYNC_ARCP_ENABLED:-}" == "true" ]]; then
+  run_step arcp-incremental npm run sync-worker:arcp-incremental
+  run_step arcp-rate-card npm run sync-worker:arcp-rate-card
+fi
+run_step defective-serials npm run sync-worker:defective-serials
+run_step cancelled-register npm run sync-worker:cancelled-register-sync
+run_step compressor-barcodes npm run sync-worker:compressor-barcodes
+
+if [[ "$failed" -ne 0 ]]; then
+  echo "=== morning-sync finished with failures ==="
+  exit 1
+fi
+echo "=== morning-sync complete ==="

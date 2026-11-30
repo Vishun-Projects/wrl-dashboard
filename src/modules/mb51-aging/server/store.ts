@@ -166,7 +166,7 @@ async function insertRowBatch(
       const isoDate = serialToIsoDate(row.d);
 
       placeholders.push(
-        `($${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++})`
+        `($${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++})`
       );
       values.push(
         importId,
@@ -184,6 +184,7 @@ async function insertRowBatch(
         row.mt ?? '',
         row.mtx ?? '',
         row.tx ?? '',
+        row.sl ?? '',
         row.amt ?? null,
         seq
       );
@@ -208,6 +209,7 @@ async function insertRowBatch(
           movement_type,
           movement_type_text,
           item_text,
+          storage_location,
           amt_in_loc_cur,
           seq_order
         ) VALUES ${placeholders.join(',')}
@@ -313,6 +315,7 @@ export async function fetchLatestMb51AgingPage(opts?: {
         movement_type: string;
         movement_type_text: string;
         item_text: string;
+        storage_location: string;
         amt_in_loc_cur: string | null;
         seq_order: number;
       }>(
@@ -331,6 +334,7 @@ export async function fetchLatestMb51AgingPage(opts?: {
         movement_type,
         movement_type_text,
         item_text,
+        storage_location,
         amt_in_loc_cur::text AS amt_in_loc_cur,
         seq_order
       FROM mb51_aging_rows
@@ -356,6 +360,7 @@ export async function fetchLatestMb51AgingPage(opts?: {
         mt: r.movement_type,
         mtx: r.movement_type_text,
         tx: r.item_text,
+        sl: r.storage_location,
         amt: r.amt_in_loc_cur != null ? Number(r.amt_in_loc_cur) : null,
         s: r.seq_order,
       }));
@@ -431,6 +436,10 @@ export async function saveMb51AgingImport(opts: {
     async (client) => {
       // Same-file duplicates must insert; legacy unique fingerprint index blocks them.
       await client.query(`DROP INDEX IF EXISTS idx_mb51_aging_rows_import_dedupe`);
+      await client.query(`
+        ALTER TABLE mb51_aging_rows
+          ADD COLUMN IF NOT EXISTS storage_location text NOT NULL DEFAULT ''
+      `);
 
       async function refreshImportCounts(id: string, rowCount: number, finalize: boolean) {
         if (finalize) {

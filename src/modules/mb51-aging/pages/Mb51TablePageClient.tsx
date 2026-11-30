@@ -5,10 +5,12 @@ import Link from 'next/link';
 import * as XLSX from 'xlsx';
 import type { Mb51AgingImportMeta, Mb51AgingMovement } from '@/modules/mb51-aging/types';
 import {
+  downloadMb51MovementsCsv,
   fetchMb51Facets,
   fetchMb51Meta,
   fetchMb51MovementsPage,
 } from '@/modules/mb51-aging/api-client';
+import { feedback } from '@/lib/ui/feedback';
 import { saveMb51AgingRows } from '@/modules/mb51-aging/save-client';
 import {
   downloadMb51TemplateCsv,
@@ -886,9 +888,9 @@ export default function Mb51TablePageClient() {
   const sortArrow = (key: string) =>
     sortKey === key ? <span className="ar">{sortDir > 0 ? ' ▲' : ' ▼'}</span> : null;
 
-  // Excel export
-  const exportXls = (all = false) => {
-    const target = all ? rows : sortedRows;
+  // Export current page as XLSX
+  const exportXls = () => {
+    const target = sortedRows;
     if (!target.length) return;
 
     const aoa: (string | number)[][] = [
@@ -896,7 +898,7 @@ export default function Mb51TablePageClient() {
       ['Total exported rows', target.length, 'Posting date range', dateFrom || '–', 'to', dateTo || '–'],
       [],
       [
-        'Seq #', 'Posting Date', 'Plant', 'Material Document', 'Movement Type', 'Movement Text', 'Text',
+        'Seq #', 'Posting Date', 'Plant', 'Material Document', 'Movement Type', 'Movement Text', 'Call No',
         'Material Code', 'Material Description', 'Material Group', 'Quantity', 'UoM', 'Vendor Code', 'SAP Vendor Name',
       ],
     ];
@@ -915,7 +917,33 @@ export default function Mb51TablePageClient() {
     ];
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, 'Movements');
-    XLSX.writeFile(workbook, all ? 'MB51_All_Movements.xlsx' : 'MB51_Filtered_Movements.xlsx');
+    XLSX.writeFile(workbook, 'MB51_Filtered_Movements.xlsx');
+  };
+
+  const [exportingAll, setExportingAll] = useState(false);
+  const exportAllCsv = async () => {
+    if (exportingAll) return;
+    setExportingAll(true);
+    try {
+      await downloadMb51MovementsCsv({
+        importId: activeImportId,
+        dateFrom: dateToSerial(dateFrom),
+        dateTo: dateToSerial(dateTo),
+        plants: [...selectedPlants],
+        vendors: [...selectedVendors],
+        groups: [...selectedGroups],
+        materials: [...selectedMaterials],
+        movements: [...selectedMovements],
+        q: searchQuery,
+        onProgress: (msg) => setLoadMsg(msg),
+      });
+      feedback.actionSuccess('CSV export started / saved');
+    } catch (err) {
+      feedback.actionFailed(err instanceof Error ? err.message : 'Export failed');
+    } finally {
+      setExportingAll(false);
+      setLoadMsg('');
+    }
   };
 
   return (
@@ -973,7 +1001,7 @@ export default function Mb51TablePageClient() {
               <b>Select or drop one or more MB51 exports (.xlsx / .xls / .csv)</b>
               <div className="msg">
                 Required: Posting Date, Material, Quantity (or Qty in unit of entry). Optional: Plant,
-                Material Document, description, group, UoM, Supplier, Movement Type, Text. Files merge
+                Material Document, description, group, UoM, Supplier, Movement Type, Call No. Files merge
                 into the overall dataset; one FIFO snapshot is rebuilt (cross-file duplicates skipped; same-file duplicates kept).
               </div>
               <p style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
@@ -1135,13 +1163,20 @@ export default function Mb51TablePageClient() {
                 </div>
                 <div className="f">
                   <label htmlFor="table-search">Search in table</label>
-                  <input id="table-search" type="text" placeholder="Search material, doc, vendor, plant, text…" value={searchQuery}
+                  <input id="table-search" type="text" placeholder="Search material, doc, vendor, plant, call no…" value={searchQuery}
                     onChange={(event) => { setSearchQuery(event.target.value); setPage(1); }} />
                 </div>
                 <div className="actions">
                   <button type="button" className="btn sec" onClick={handleResetFilters}>Reset</button>
-                  <button type="button" className="btn sec" onClick={() => exportXls(false)}>Export View</button>
-                  <button type="button" className="btn" onClick={() => exportXls(true)}>Export All</button>
+                  <button type="button" className="btn sec" onClick={() => exportXls()}>Export View</button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={exportingAll}
+                    onClick={() => void exportAllCsv()}
+                  >
+                    {exportingAll ? 'Exporting…' : 'Export All'}
+                  </button>
                 </div>
               </div>
             </div>
@@ -1199,7 +1234,7 @@ export default function Mb51TablePageClient() {
                       <th onClick={() => handleSort('dc')}>Material Doc {sortArrow('dc')}</th>
                       <th onClick={() => handleSort('mt')}>Mov. Type {sortArrow('mt')}</th>
                       <th onClick={() => handleSort('mtx')}>Movement Text {sortArrow('mtx')}</th>
-                      <th onClick={() => handleSort('tx')}>Text {sortArrow('tx')}</th>
+                      <th onClick={() => handleSort('tx')}>Call No {sortArrow('tx')}</th>
                       <th onClick={() => handleSort('m')}>Material {sortArrow('m')}</th>
                       <th onClick={() => handleSort('md')}>Description {sortArrow('md')}</th>
                       <th onClick={() => handleSort('g')}>Group {sortArrow('g')}</th>

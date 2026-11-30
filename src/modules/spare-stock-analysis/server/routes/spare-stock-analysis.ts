@@ -15,6 +15,7 @@ import {
   fetchSpareStockRows,
   fetchSpareStockSummary,
   fetchSpareStockUnmapped,
+  getSpareStockAggStatus,
   importSpareStockFromStaging,
   insertSpareStockStagingRows,
   previewSpareStockStaging,
@@ -125,6 +126,14 @@ function isParsedRow(v: unknown): v is SpareStockParsedRow {
 
 export async function GET(req: NextRequest) {
   try {
+    const { searchParams } = new URL(req.url);
+    const mode = searchParams.get('mode') ?? 'summary';
+
+    // File read only — before RBAC so the progress poll does not stampede auth/DB.
+    if (mode === 'agg-status') {
+      return NextResponse.json(getSpareStockAggStatus());
+    }
+
     const auth = await requireRbac(req, { pageId: 'spare_stock_analysis' });
     if (!auth.ok) return auth.response;
 
@@ -132,9 +141,6 @@ export async function GET(req: NextRequest) {
       auth.security.isHod,
       auth.security.assignedOffices
     );
-
-    const { searchParams } = new URL(req.url);
-    const mode = searchParams.get('mode') ?? 'summary';
 
     if (mode === 'options') {
       const options = await fetchSpareStockOptions(allowedPlants);
@@ -160,7 +166,16 @@ export async function GET(req: NextRequest) {
       return NextResponse.json(report);
     }
 
-    const summary = await fetchSpareStockSummary(filters);
+    const balancePage = Math.max(1, Number(searchParams.get('balancePage')) || 1);
+    const balancePageSize = Math.min(
+      200,
+      Math.max(1, Number(searchParams.get('balancePageSize')) || 50)
+    );
+    const summary = await fetchSpareStockSummary({
+      ...filters,
+      balancePage,
+      balancePageSize,
+    });
     return NextResponse.json(summary);
   } catch (err) {
     console.error('[spare-stock-analysis GET]', err);

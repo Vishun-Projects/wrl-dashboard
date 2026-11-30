@@ -1,4 +1,4 @@
--- Chunk 57: editable movement-type map + debit/credit blank-location clean view.
+-- Chunk 57: editable movement-type map + clean view over latest MB51 (blank SLOC).
 
 CREATE TABLE IF NOT EXISTS spare_stock_mvt_map (
   mvt     text PRIMARY KEY,
@@ -30,71 +30,38 @@ ON CONFLICT (mvt) DO UPDATE
 SET kind = EXCLUDED.kind,
     effect = EXCLUDED.effect;
 
--- Rule 3: when plant+mat_doc+material+abs(qty)+mvt has both debit and credit,
--- keep only blank storage-location rows.
+-- Spare Stock source: latest mb51_aging import, blank Storage Location only.
+-- If import_id type must change (bigint → uuid), DROP VIEW first then recreate.
 CREATE OR REPLACE VIEW spare_stock_mvt_clean AS
-WITH tagged AS (
-  SELECT
-    m.row_key,
-    m.import_id,
-    m.plant,
-    m.mat_doc,
-    m.doc_date,
-    m.posting_date,
-    m.material,
-    m.material_description,
-    m.location,
-    m.uom,
-    m.qty,
-    m.lc_amount,
-    m.mvt,
-    m.mvt_text,
-    m.txn_type,
-    m.batch,
-    m.entry_date,
-    m.entry_time,
-    m.sap_user,
-    m.material_group,
-    m.customer,
-    m.header_text,
-    m.call_no,
-    m.mat_yr,
-    m.order_no,
-    m.supplier,
-    BOOL_OR(m.qty > 0) OVER w AS has_pos,
-    BOOL_OR(m.qty < 0) OVER w AS has_neg
-  FROM spare_stock_movements m
-  WINDOW w AS (
-    PARTITION BY m.plant, m.mat_doc, m.material, ABS(m.qty), m.mvt
-  )
-)
 SELECT
-  row_key,
-  import_id,
-  plant,
-  mat_doc,
-  doc_date,
-  posting_date,
-  material,
-  material_description,
-  location,
-  uom,
-  qty,
-  lc_amount,
-  mvt,
-  mvt_text,
-  txn_type,
-  batch,
-  entry_date,
-  entry_time,
-  sap_user,
-  material_group,
-  customer,
-  header_text,
-  call_no,
-  mat_yr,
-  order_no,
-  supplier
-FROM tagged
-WHERE NOT (has_pos AND has_neg)
-   OR NULLIF(TRIM(COALESCE(location, '')), '') IS NULL;
+  (r.import_id::text || ':' || r.seq_order::text) AS row_key,
+  r.import_id,
+  r.plant,
+  NULLIF(r.material_document, '') AS mat_doc,
+  NULL::date AS doc_date,
+  r.posting_date,
+  r.material,
+  r.material_description,
+  r.storage_location AS location,
+  r.uom,
+  r.qty,
+  r.amt_in_loc_cur AS lc_amount,
+  r.movement_type AS mvt,
+  r.movement_type_text AS mvt_text,
+  ''::text AS txn_type,
+  ''::text AS batch,
+  NULL::date AS entry_date,
+  NULL::text AS entry_time,
+  ''::text AS sap_user,
+  r.material_group,
+  ''::text AS customer,
+  ''::text AS header_text,
+  NULLIF(btrim(r.item_text), '') AS call_no,
+  NULL::text AS mat_yr,
+  NULL::text AS order_no,
+  NULLIF(r.vendor, '') AS supplier
+FROM mb51_aging_rows r
+WHERE r.import_id = (
+  SELECT id FROM mb51_aging_imports ORDER BY imported_at DESC NULLS LAST LIMIT 1
+)
+  AND btrim(COALESCE(r.storage_location, '')) = '';

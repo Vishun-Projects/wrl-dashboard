@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# CRM read-model sync — long-running daemon (incremental every 3 min by default).
-# Managed by systemd: fast-close-sync-worker.service
+# OPTIONAL escape hatch — daytime sync is 08:00 IST morning cron by default.
+# Only useful when SYNC_DAEMON_LOOP_ENABLED=true and the systemd unit is enabled.
+# Managed by systemd: fast-close-sync-worker.service (disabled by default).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

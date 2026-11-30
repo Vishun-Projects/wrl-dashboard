@@ -184,6 +184,15 @@ function formatSyncWorkerError(err: unknown): string {
 }
 
 async function runDaemon(): Promise<void> {
+  // Daytime 3-min loop is retired — jobs run once at 08:00 IST (morning-cancelled-compressor-sync.sh).
+  // Escape hatch only: SYNC_DAEMON_LOOP_ENABLED=true
+  if (process.env.SYNC_DAEMON_LOOP_ENABLED !== 'true') {
+    console.log(
+      '[sync-worker] Daytime daemon loop disabled (SYNC_DAEMON_LOOP_ENABLED!=true). ' +
+        'Use 08:00 IST morning-cancelled-compressor-sync.sh; calls stay midnight-only. Exiting.'
+    );
+    return;
+  }
   const callsInDaemon = process.env.SYNC_CALLS_DAEMON_ENABLED === 'true';
   console.log(
     `[sync-worker] Daemon started — interval ${INCREMENTAL_INTERVAL_MS / 1000}s · calls incremental=${callsInDaemon ? 'on' : 'off (midnight only)'}`
@@ -625,19 +634,20 @@ Commands:
   retention         Purge old sync logs and ingest batches
   full-audit        Full read-model audit vs live CRM (npm run sync-worker -- full-audit)
                     --apply  refresh stale rows; --only hot,dims,facts; --resume-from-trn TRN
-  daemon            Loop ARCP / TE / Athena / cancelled register / mirror; calls only if SYNC_CALLS_DAEMON_ENABLED=true
+  daemon            No-op unless SYNC_DAEMON_LOOP_ENABLED=true (daytime loop retired → 08:00 morning cron)
 
-Live sync: PostgresAutoSync in the app (see docs/sync.md). Use daemon only if you need
-sync while no browser is open.
+Live sync: PostgresAutoSync in the app (see docs/sync.md). Daytime CRM pulls run once at
+08:00 IST (morning-cancelled-compressor-sync.sh). Calls stay midnight-only.
 
 Environment:
   DATABASE_URL           VPS Postgres (api.wrl-fsm.cloud; CLI uses direct :5432)
   SYNC_WORKER_ENABLED    Must be "true" for incremental/nightly/daemon
-  SYNC_CALLS_DAEMON_ENABLED  If "true", daemon runs calls incremental every SYNC_INTERVAL_MS (default off — midnight only)
-  SYNC_CANCELLED_REGISTER_ENABLED  Mirror/hot → calls_cancelled in daemon (default off — 08:00 IST cron)
-  SYNC_COMPRESSOR_BARCODES_ENABLED  CRM → compressor_barcodes in daemon (default off — 08:00 IST cron)
+  SYNC_DAEMON_LOOP_ENABLED  If "true", restore every-SYNC_INTERVAL_MS daemon (default off — morning cron)
+  SYNC_CALLS_DAEMON_ENABLED  Only with SYNC_DAEMON_LOOP_ENABLED; calls default midnight-only
+  SYNC_CANCELLED_REGISTER_ENABLED  Unused for schedule (08:00 morning cron always runs cancelled)
+  SYNC_COMPRESSOR_BARCODES_ENABLED  Unused for schedule (08:00 morning cron always runs barcodes)
   COMPRESSOR_BARCODES_SYNC_INTERVAL_MS  Daemon min gap if compressor re-enabled (default 3600000)
-  SYNC_DEFECTIVE_SERIALS_ENABLED  CRM defective serials → defective_serials in daemon (default on; hourly)
+  SYNC_DEFECTIVE_SERIALS_ENABLED  CRM defective serials (morning cron; daemon hourly if loop on)
   DEFECTIVE_SERIALS_SYNC_INTERVAL_MS  Daemon min gap between defective-serials syncs (default 3600000)
   SYNC_ARCP_ENABLED      Run ARCP incremental in daemon / API sync
   SYNC_TRANSACTION_ENTRY_ENABLED  TransactionEntry sync in daemon/nightly (default on; set false to disable)

@@ -1,7 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ChevronLeft, ChevronRight, Loader2, Package, Upload } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { ChevronLeft, ChevronRight, Loader2, Package } from 'lucide-react';
 import { PageShell } from '@/components/layout/PageShell';
 import { AdminTable, AdminTd, AdminTh, AdminThead, AdminTr } from '@/components/admin/AdminUi';
 import { FilterSelect } from '@/components/filters/FilterSelect';
@@ -11,22 +11,11 @@ import { useTableSort } from '@/lib/ui/table-sort';
 import { feedback } from '@/lib/ui/feedback';
 import { DateRangeSelector } from '@/modules/mis/register/components/DateRangeSelector';
 import { toDateString, type ReportDateRange } from '@/modules/mis';
-import {
-  abortSpareStockUpload,
-  postSpareStockImport,
-  prepareSpareStockSessionUpload,
-  readSpareStockApiJson,
-  SPARE_STOCK_API,
-  type SpareStockSessionUpload,
-} from '@/modules/spare-stock-analysis/upload-client';
+import { readSpareStockApiJson, SPARE_STOCK_API } from '@/modules/spare-stock-analysis/upload-client';
 import type {
   DefectiveReturnResponse,
+  SpareStockAggStatus,
   SpareStockBreakdownRow,
-  SpareStockDbDupesChoice,
-  SpareStockDupPreviewRow,
-  SpareStockImportPreview,
-  SpareStockImportResponse,
-  SpareStockInFileDupesChoice,
   SpareStockOptionsResponse,
   SpareStockMovementRow,
   SpareStockPlantMaterialRow,
@@ -36,12 +25,37 @@ import type {
 } from '@/modules/spare-stock-analysis/types';
 
 const API = SPARE_STOCK_API;
+const SUMMARY_CACHE_PREFIX = 'spare-stock-summary:v1:';
+const SUMMARY_CACHE_TTL_MS = 30 * 60 * 1000;
 
 const ALL_TIME: ReportDateRange = {
   start: new Date(0),
   end: new Date(),
   label: 'All Time',
 };
+
+function readSummaryCache(key: string): SpareStockSummaryResponse | null {
+  try {
+    const raw = sessionStorage.getItem(SUMMARY_CACHE_PREFIX + key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { at: number; data: SpareStockSummaryResponse };
+    if (!parsed?.data?.kpis || Date.now() - parsed.at > SUMMARY_CACHE_TTL_MS) return null;
+    return parsed.data;
+  } catch {
+    return null;
+  }
+}
+
+function writeSummaryCache(key: string, data: SpareStockSummaryResponse): void {
+  try {
+    sessionStorage.setItem(
+      SUMMARY_CACHE_PREFIX + key,
+      JSON.stringify({ at: Date.now(), data })
+    );
+  } catch {
+    /* quota / private mode */
+  }
+}
 
 const TXN_LABEL: Record<string, string> = {
   opening: 'Opening',
@@ -69,6 +83,8 @@ function buildParams(opts: {
   uom: string;
   page?: number;
   pageSize?: number;
+  balancePage?: number;
+  balancePageSize?: number;
 }): URLSearchParams {
   const params = new URLSearchParams();
   params.set('startDate', opts.startDate);
@@ -79,11 +95,12 @@ function buildParams(opts: {
   if (opts.uom) params.set('uoms', opts.uom);
   if (opts.page) params.set('page', String(opts.page));
   if (opts.pageSize) params.set('pageSize', String(opts.pageSize));
+  if (opts.balancePage) params.set('balancePage', String(opts.balancePage));
+  if (opts.balancePageSize) params.set('balancePageSize', String(opts.balancePageSize));
   return params;
 }
 
 export default function SpareStockAnalysisPageClient() {
-  const inputRef = useRef<HTMLInputElement>(null);
   const [dateRange, setDateRange] = useState<ReportDateRange>(ALL_TIME);
   const startDate = useMemo(() => toDateString(dateRange.start), [dateRange.start]);
   const endDate = useMemo(() => toDateString(dateRange.end), [dateRange.end]);
@@ -93,7 +110,9 @@ export default function SpareStockAnalysisPageClient() {
   const [material, setMaterial] = useState('');
   const [uom, setUom] = useState('');
   const [page, setPage] = useState(1);
+  const [balancePage, setBalancePage] = useState(1);
   const pageSize = 50;
+  const balancePageSize = 50;
 
   const [options, setOptions] = useState<SpareStockOptionsResponse>({
     plants: [],
@@ -106,13 +125,10 @@ export default function SpareStockAnalysisPageClient() {
   const [unmapped, setUnmapped] = useState<SpareStockUnmappedMvt[]>([]);
   const [defective, setDefective] = useState<DefectiveReturnResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [uploading, setUploading] = useState(false);
-  const [uploadLabel, setUploadLabel] = useState('Importing…');
-  const [fileName, setFileName] = useState('');
-  const [pendingUpload, setPendingUpload] = useState<SpareStockSessionUpload | null>(null);
-  const [preview, setPreview] = useState<SpareStockImportPreview | null>(null);
-  const [inFileDupes, setInFileDupes] = useState<SpareStockInFileDupesChoice>('skip');
-  const [dbDupes, setDbDupes] = useState<SpareStockDbDupesChoice>('skip');
+  const [loadStartedAt, setLoadStartedAt] = useState(() => Date.now());
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [aggStatus, setAggStatus] = useState<SpareStockAggStatus | null>(null);
+  const [fromCache, setFromCache] = useState(false);
 
   const plantOpts = useMemo<FilterSelectOption[]>(() => options.plants, [options.plants]);
   const supplierOpts = useMemo<FilterSelectOption[]>(
@@ -128,7 +144,10 @@ export default function SpareStockAnalysisPageClient() {
     [options.uoms]
   );
 
-  const resetPage = useCallback(() => setPage(1), []);
+  const resetPage = useCallback(() => {
+    setPage(1);
+    setBalancePage(1);
+  }, []);
 
   const refreshOptions = useCallback(async () => {
     try {
@@ -142,122 +161,134 @@ export default function SpareStockAnalysisPageClient() {
   }, []);
 
   const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const base = { startDate, endDate, plant, supplier, material, uom };
-      if (view === 'defective') {
+    const base = { startDate, endDate, plant, supplier, material, uom };
+    if (view === 'defective') {
+      setLoading(true);
+      setFromCache(false);
+      try {
         const res = await fetch(`${API}?mode=defective&${buildParams(base).toString()}`, {
           credentials: 'include',
         });
         const json = await readSpareStockApiJson(res);
         if (!res.ok) throw new Error(String(json.error || 'Failed to load defective returns'));
         setDefective(json as unknown as DefectiveReturnResponse);
-        return;
+      } catch (err) {
+        feedback.actionFailed(err instanceof Error ? err.message : 'Failed to load spare stock');
+      } finally {
+        setLoading(false);
       }
-      const [summaryRes, rowsRes, unmappedRes] = await Promise.all([
-        fetch(`${API}?mode=summary&${buildParams(base).toString()}`, { credentials: 'include' }),
-        fetch(`${API}?mode=rows&${buildParams({ ...base, page, pageSize }).toString()}`, {
-          credentials: 'include',
-        }),
-        fetch(`${API}?mode=unmapped`, { credentials: 'include' }),
-      ]);
+      return;
+    }
+
+    const cacheKey = buildParams({
+      ...base,
+      balancePage,
+      balancePageSize,
+    }).toString();
+    const cached = readSummaryCache(cacheKey);
+    if (cached) {
+      setSummary(cached);
+      setRowsData(null);
+      setLoading(false);
+      setFromCache(true);
+    } else {
+      setLoading(true);
+      setFromCache(false);
+      setLoadStartedAt(Date.now());
+      setElapsedSec(0);
+      setAggStatus(null);
+    }
+
+    try {
+      // Summary alone — never parallel with unmapped/options (those steal pool + scan 2M rows).
+      const summaryRes = await fetch(`${API}?mode=summary&${cacheKey}`, {
+        credentials: 'include',
+      });
       const summaryJson = await readSpareStockApiJson(summaryRes);
-      const rowsJson = await readSpareStockApiJson(rowsRes);
-      const unmappedJson = await readSpareStockApiJson(unmappedRes);
       if (!summaryRes.ok) throw new Error(String(summaryJson.error || 'Failed to load summary'));
-      if (!rowsRes.ok) throw new Error(String(rowsJson.error || 'Failed to load rows'));
-      setSummary(summaryJson as unknown as SpareStockSummaryResponse);
-      setRowsData(rowsJson as unknown as SpareStockRowsResponse);
-      if (unmappedRes.ok) {
-        const list = (unmappedJson as { unmapped?: SpareStockUnmappedMvt[] }).unmapped;
-        setUnmapped(Array.isArray(list) ? list : []);
-      } else {
-        setUnmapped([]);
-      }
+      const data = summaryJson as unknown as SpareStockSummaryResponse;
+      setSummary(data);
+      setRowsData(null);
+      writeSummaryCache(cacheKey, data);
+      setFromCache(false);
+      setLoading(false);
+
+      // After KPIs: filters + unmapped (never compete with summary for the pool).
+      void refreshOptions();
+      void (async () => {
+        try {
+          const unmappedRes = await fetch(`${API}?mode=unmapped`, { credentials: 'include' });
+          const unmappedJson = await readSpareStockApiJson(unmappedRes);
+          if (!unmappedRes.ok) return;
+          const list = (unmappedJson as { unmapped?: SpareStockUnmappedMvt[] }).unmapped;
+          setUnmapped(Array.isArray(list) ? list : []);
+        } catch {
+          setUnmapped([]);
+        }
+      })();
     } catch (err) {
-      feedback.actionFailed(err instanceof Error ? err.message : 'Failed to load spare stock');
-    } finally {
+      if (!cached) {
+        feedback.actionFailed(err instanceof Error ? err.message : 'Failed to load spare stock');
+      }
       setLoading(false);
     }
-  }, [startDate, endDate, plant, supplier, material, uom, page, view]);
+  }, [startDate, endDate, plant, supplier, material, uom, view, balancePage, refreshOptions]);
 
-  useEffect(() => {
-    void refreshOptions();
-  }, [refreshOptions]);
+  const loadMovements = useCallback(async () => {
+    const base = { startDate, endDate, plant, supplier, material, uom };
+    try {
+      const res = await fetch(
+        `${API}?mode=rows&${buildParams({ ...base, page, pageSize }).toString()}`,
+        { credentials: 'include' }
+      );
+      const json = await readSpareStockApiJson(res);
+      if (!res.ok) throw new Error(String(json.error || 'Failed to load movements'));
+      setRowsData(json as unknown as SpareStockRowsResponse);
+    } catch (err) {
+      feedback.actionFailed(err instanceof Error ? err.message : 'Failed to load movements');
+    }
+  }, [startDate, endDate, plant, supplier, material, uom, page]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  async function finishImport(result: SpareStockImportResponse) {
-    const bits = [`Imported ${result.inserted.toLocaleString()} row(s)`];
-    if (result.inFileImported) bits.push(`${result.inFileImported} same-file extra(s)`);
-    if (result.dbReplaced) bits.push(`${result.dbReplaced} replaced in DB`);
-    if (result.dbSkipped) bits.push(`${result.dbSkipped} already in DB skipped`);
-    if (result.duplicates && !result.dbSkipped) {
-      bits.push(`${result.duplicates} duplicate(s) skipped`);
-    }
-    feedback.actionSuccess(bits.join(' · '));
-    setPreview(null);
-    setPendingUpload(null);
-    await refreshOptions();
-    resetPage();
-    await load();
-  }
+  // Honest wait clock while a cold summary is in flight.
+  useEffect(() => {
+    if (!loading || view === 'defective') return;
+    const id = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - loadStartedAt) / 1000));
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [loading, view, loadStartedAt]);
 
-  async function onFile(file: File | null) {
-    if (!file) return;
-    setFileName(file.name);
-    setUploading(true);
-    setUploadLabel('Parsing MB51…');
-    let upload: SpareStockSessionUpload | null = null;
-    try {
-      upload = await prepareSpareStockSessionUpload(file, setUploadLabel);
-      const data = await postSpareStockImport(upload, 'preview', undefined, setUploadLabel);
-      const next = data as unknown as SpareStockImportPreview;
-      if (next.kind !== 'preview') throw new Error('Unexpected import response');
-      if (next.inFile.extraCount === 0 && next.inDb.count === 0) {
-        const committed = (await postSpareStockImport(upload, 'commit', {
-          inFileDupes: 'skip',
-          dbDupes: 'skip',
-        }, setUploadLabel)) as unknown as SpareStockImportResponse;
-        await finishImport(committed);
-        return;
+  // Poll rebuild progress only while building (not every 500ms for the whole summary).
+  useEffect(() => {
+    if (!loading || view === 'defective') return;
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const res = await fetch(`${API}?mode=agg-status`);
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as SpareStockAggStatus;
+        if (!cancelled) setAggStatus(data);
+      } catch {
+        /* ignore */
       }
-      setPendingUpload(upload);
-      setInFileDupes('skip');
-      setDbDupes('skip');
-      setPreview(next);
-    } catch (err) {
-      if (upload) void abortSpareStockUpload(upload);
-      feedback.actionFailed(err instanceof Error ? err.message : 'Import failed');
-    } finally {
-      setUploading(false);
-      if (inputRef.current) inputRef.current.value = '';
-    }
-  }
-
-  async function confirmImport() {
-    if (!pendingUpload) return;
-    setUploading(true);
-    try {
-      const committed = (await postSpareStockImport(pendingUpload, 'commit', {
-        inFileDupes,
-        dbDupes,
-      }, setUploadLabel)) as unknown as SpareStockImportResponse;
-      await finishImport(committed);
-    } catch (err) {
-      feedback.actionFailed(err instanceof Error ? err.message : 'Import failed');
-    } finally {
-      setUploading(false);
-    }
-  }
+    };
+    void tick();
+    const id = window.setInterval(() => void tick(), 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [loading, view]);
 
   const kpis = summary?.kpis;
   const last = summary?.lastImport;
   const rows = rowsData?.rows ?? [];
-  const total = rowsData?.total ?? 0;
-  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const total = rowsData?.total ?? summary?.mappedMovementCount ?? 0;
+  const totalPages = Math.max(1, Math.ceil((rowsData?.total ?? total) / pageSize));
 
   const kpiCards = [
     { label: 'Opening', value: kpis?.opening ?? 0 },
@@ -272,29 +303,18 @@ export default function SpareStockAnalysisPageClient() {
       title="Spare Stock Analysis"
       subtitle={
         last
-          ? `${last.fileName} · ${last.inserted.toLocaleString()} new / ${last.duplicates.toLocaleString()} dup · ${formatUiDateTime(last.importedAt)}`
-          : 'Upload SAP MB51 .htm to build the spare stock ledger'
+          ? `From MB51 Movements (blank Storage Location) · ${last.fileName} · ${last.inserted.toLocaleString()} rows · ${formatUiDateTime(last.importedAt)}`
+          : 'Uses latest MB51 Movements import — blank Storage Location rows only'
       }
       icon={<Package className="h-4 w-4" />}
       actions={
-        <div className="flex items-center gap-2">
-          <input
-            ref={inputRef}
-            type="file"
-            accept=".htm,.html,text/html"
-            className="hidden"
-            onChange={(e) => void onFile(e.target.files?.[0] ?? null)}
-          />
-          <button
-            type="button"
-            className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-[12px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-            onClick={() => inputRef.current?.click()}
-            disabled={uploading}
-          >
-            {uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
-            {uploading ? uploadLabel : fileName || 'Import MB51.htm'}
-          </button>
-        </div>
+        <p className="max-w-sm text-right text-[11px] leading-snug text-slate-500">
+          Import via{' '}
+          <a href="/report/mb51-table" className="font-medium text-slate-700 underline-offset-2 hover:underline">
+            MB51 Movements
+          </a>
+          . Spare Stock shows blank SLOC only.
+        </p>
       }
       toolbar={
         <div className="register-filter-bar border-b border-slate-200 bg-bg-canvas px-3 py-1.5">
@@ -397,32 +417,45 @@ export default function SpareStockAnalysisPageClient() {
             </div>
             <span className="ml-auto shrink-0 self-end pb-1 text-[12px] text-slate-500">
               {loading
-                ? 'Loading…'
+                ? `Loading… ${elapsedSec}s`
                 : view === 'defective'
                   ? `${(defective?.rows.length ?? 0).toLocaleString()} call(s)`
-                  : `${total.toLocaleString()} movements in range`}
+                  : `${total.toLocaleString()} movements in range${fromCache ? ' · cached' : ''}`}
             </span>
           </div>
         </div>
       }
     >
       <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-hidden p-2">
-          {preview ? (
-            <div className="max-h-56 shrink-0 overflow-auto custom-scrollbar">
-            <ImportDecisionPanel
-              preview={preview}
-              inFileDupes={inFileDupes}
-              dbDupes={dbDupes}
-              uploading={uploading}
-              onInFile={setInFileDupes}
-              onDb={setDbDupes}
-              onCancel={() => {
-                if (pendingUpload) void abortSpareStockUpload(pendingUpload);
-                setPreview(null);
-                setPendingUpload(null);
-              }}
-              onConfirm={() => void confirmImport()}
-            />
+          {loading && view !== 'defective' ? (
+            <div className="shrink-0 rounded-md border border-slate-200 bg-slate-50 px-3 py-2">
+              <div className="flex items-center justify-between gap-2 text-[12px] text-slate-700">
+                <span className="font-medium">
+                  {aggStatus?.status === 'running' && /plant/i.test(aggStatus.label)
+                    ? aggStatus.label
+                    : aggStatus?.label || 'Computing stock totals…'}
+                </span>
+                <span className="tabular-nums text-slate-500">{elapsedSec}s elapsed</span>
+              </div>
+              <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-slate-200">
+                <div
+                  className="h-full rounded-full bg-slate-800 transition-[width] duration-300"
+                  style={{
+                    width: `${
+                      aggStatus?.status === 'running' && aggStatus.total > 1
+                        ? Math.max(aggStatus.percent, 4)
+                        : Math.min(95, 8 + elapsedSec * 2)
+                    }%`,
+                  }}
+                />
+              </div>
+              <p className="mt-1 text-[11px] text-slate-500">
+                {aggStatus?.status === 'running' && /plant/i.test(aggStatus.label || '')
+                  ? `${aggStatus.done.toLocaleString()} / ${aggStatus.total.toLocaleString()} plants — stay on this page`
+                  : elapsedSec < 15
+                    ? 'Usually under 15s when the daily aggregate is already built.'
+                    : `Still working (${elapsedSec}s). All Time scans every plant×part — leave this tab open.`}
+              </p>
             </div>
           ) : null}
           {view === 'defective' ? (
@@ -434,182 +467,20 @@ export default function SpareStockAnalysisPageClient() {
               summary={summary}
               unmapped={unmapped}
               rows={rows}
+              rowsLoading={rowsData == null}
               page={page}
               totalPages={totalPages}
               total={total}
               onPage={setPage}
+              balancePage={balancePage}
+              onBalancePage={setBalancePage}
+              onNeedMovements={() => {
+                void loadMovements();
+              }}
             />
           )}
       </div>
     </PageShell>
-  );
-}
-
-function DupTable({ rows, more }: { rows: SpareStockDupPreviewRow[]; more: number }) {
-  return (
-    <AdminTable className="w-full min-w-0 border-collapse text-left">
-      <AdminThead>
-        <tr>
-          <AdminTh>Mat. Doc.</AdminTh>
-          <AdminTh>Date</AdminTh>
-          <AdminTh>Part</AdminTh>
-          <AdminTh align="right">Qty</AdminTh>
-          <AdminTh>MvT</AdminTh>
-          <AdminTh>Copies</AdminTh>
-          <AdminTh>Call</AdminTh>
-        </tr>
-      </AdminThead>
-      <tbody>
-        {rows.map((r, i) => (
-          <AdminTr key={`${r.matDoc}-${r.material}-${i}`}>
-            <AdminTd>{r.matDoc}</AdminTd>
-            <AdminTd>{formatUiDate(r.postingDate)}</AdminTd>
-            <AdminTd className="max-w-[14rem] truncate" title={r.materialDescription}>
-              {r.material}
-              {r.materialDescription ? ` — ${r.materialDescription}` : ''}
-            </AdminTd>
-            <AdminTd align="right">{formatQty(r.qty)}</AdminTd>
-            <AdminTd>{r.mvt}</AdminTd>
-            <AdminTd>{r.copies}</AdminTd>
-            <AdminTd>{r.callNo}</AdminTd>
-          </AdminTr>
-        ))}
-        {more > 0 ? (
-          <tr>
-            <td className="px-3 py-2 text-[12px] text-slate-500" colSpan={7}>
-              + {more.toLocaleString()} more
-            </td>
-          </tr>
-        ) : null}
-      </tbody>
-    </AdminTable>
-  );
-}
-
-function ImportDecisionPanel({
-  preview,
-  inFileDupes,
-  dbDupes,
-  uploading,
-  onInFile,
-  onDb,
-  onCancel,
-  onConfirm,
-}: {
-  preview: SpareStockImportPreview;
-  inFileDupes: SpareStockInFileDupesChoice;
-  dbDupes: SpareStockDbDupesChoice;
-  uploading: boolean;
-  onInFile: (v: SpareStockInFileDupesChoice) => void;
-  onDb: (v: SpareStockDbDupesChoice) => void;
-  onCancel: () => void;
-  onConfirm: () => void;
-}) {
-  return (
-    <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3 shadow-2xs">
-      <div className="text-[13px] font-semibold text-slate-800">This file needs a decision before import</div>
-      <p className="mt-1 text-[12px] text-slate-600">
-        {preview.parsed.toLocaleString()} rows parsed · {preview.newCount.toLocaleString()} new
-        {preview.inFile.extraCount
-          ? ` · ${preview.inFile.extraCount.toLocaleString()} extra copies inside this file`
-          : ''}
-        {preview.inDb.count
-          ? ` · ${preview.inDb.count.toLocaleString()} already in the database`
-          : ''}
-      </p>
-
-      {preview.inFile.extraCount > 0 ? (
-        <div className="mt-3 rounded-lg border border-amber-300 bg-white p-2">
-          <div className="text-[12px] font-semibold text-amber-900">Same-file duplicates</div>
-          <p className="mt-0.5 text-[11px] text-slate-600">
-            These lines repeat inside this HTM (same document, part, qty, time). Not a previous
-            import.
-          </p>
-          <div className="mt-2 flex flex-wrap gap-3 text-[12px] text-slate-700">
-            <label className="inline-flex items-center gap-1.5">
-              <input
-                type="radio"
-                name="infile"
-                checked={inFileDupes === 'skip'}
-                onChange={() => onInFile('skip')}
-              />
-              Keep one copy (skip extras)
-            </label>
-            <label className="inline-flex items-center gap-1.5">
-              <input
-                type="radio"
-                name="infile"
-                checked={inFileDupes === 'import'}
-                onChange={() => onInFile('import')}
-              />
-              Import extra copies too
-            </label>
-          </div>
-          <DupTable rows={preview.inFile.groups} more={0} />
-        </div>
-      ) : null}
-
-      {preview.inDb.count > 0 ? (
-        <div className="mt-3 rounded-lg border border-sky-300 bg-sky-50 p-2">
-          <div className="text-[12px] font-semibold text-sky-950">Already in database</div>
-          <p className="mt-0.5 text-[11px] text-slate-600">
-            These are not repeats inside this file. They match a row stored from an earlier import.
-          </p>
-          <div className="mt-2 flex flex-wrap gap-3 text-[12px] text-slate-700">
-            <label className="inline-flex items-center gap-1.5">
-              <input
-                type="radio"
-                name="indb"
-                checked={dbDupes === 'skip'}
-                onChange={() => onDb('skip')}
-              />
-              Skip (keep what is in DB)
-            </label>
-            <label className="inline-flex items-center gap-1.5">
-              <input
-                type="radio"
-                name="indb"
-                checked={dbDupes === 'replace'}
-                onChange={() => onDb('replace')}
-              />
-              Replace existing
-            </label>
-            <label className="inline-flex items-center gap-1.5">
-              <input
-                type="radio"
-                name="indb"
-                checked={dbDupes === 'keep'}
-                onChange={() => onDb('keep')}
-              />
-              Keep both (add again)
-            </label>
-          </div>
-          <DupTable
-            rows={preview.inDb.groups}
-            more={Math.max(0, preview.inDb.count - preview.inDb.groups.length)}
-          />
-        </div>
-      ) : null}
-
-      <div className="mt-3 flex flex-wrap gap-2">
-        <button
-          type="button"
-          className="rounded-md bg-slate-900 px-3 py-1.5 text-[12px] font-semibold text-white disabled:opacity-50"
-          disabled={uploading}
-          onClick={onConfirm}
-        >
-          {uploading ? 'Importing…' : 'Import with these choices'}
-        </button>
-        <button
-          type="button"
-          className="rounded-md border border-slate-200 bg-white px-3 py-1.5 text-[12px] font-medium text-slate-700"
-          disabled={uploading}
-          onClick={onCancel}
-        >
-          Cancel
-        </button>
-      </div>
-    </div>
   );
 }
 
@@ -962,22 +833,33 @@ function StockView({
   summary,
   unmapped,
   rows,
+  rowsLoading,
   page,
   totalPages,
   total,
   onPage,
+  balancePage,
+  onBalancePage,
+  onNeedMovements,
 }: {
   loading: boolean;
   kpiCards: Array<{ label: string; value: number }>;
   summary: SpareStockSummaryResponse | null;
   unmapped: SpareStockUnmappedMvt[];
   rows: SpareStockMovementRow[];
+  rowsLoading: boolean;
   page: number;
   totalPages: number;
   total: number;
   onPage: (n: number | ((p: number) => number)) => void;
+  balancePage: number;
+  onBalancePage: (n: number | ((p: number) => number)) => void;
+  onNeedMovements: () => void;
 }) {
   const [panel, setPanel] = useState<'balance' | 'movements' | 'branch'>('balance');
+  useEffect(() => {
+    if (panel === 'movements') onNeedMovements();
+  }, [panel, page, onNeedMovements]);
   const moveSort = useTableSort<
     | 'postingDate'
     | 'plant'
@@ -1029,14 +911,18 @@ function StockView({
       <StockPanelTabs
         panel={panel}
         onChange={setPanel}
-        balanceCount={summary?.byPlantMaterial.length ?? 0}
-        movementCount={total}
+        balanceCount={summary?.byPlantMaterialTotal ?? summary?.byPlantMaterial.length ?? 0}
+        movementCount={summary?.mappedMovementCount ?? total}
       />
       {panel === 'balance' ? (
         <PlantMaterialTable
           className="min-h-0 flex-1"
           loading={loading}
           rows={summary?.byPlantMaterial ?? []}
+          total={summary?.byPlantMaterialTotal ?? summary?.byPlantMaterial.length ?? 0}
+          page={summary?.balancePage ?? balancePage}
+          pageSize={summary?.balancePageSize ?? 50}
+          onPage={onBalancePage}
         />
       ) : null}
       {panel === 'branch' ? (
@@ -1135,7 +1021,7 @@ function StockView({
               </tr>
             </AdminThead>
             <tbody>
-              {loading ? (
+              {loading || rowsLoading ? (
                 <tr>
                   <td className="px-3 py-8 text-center text-[12px] text-slate-500" colSpan={11}>
                     Loading…
@@ -1177,10 +1063,18 @@ function StockView({
 function PlantMaterialTable({
   loading,
   rows,
+  total,
+  page,
+  pageSize,
+  onPage,
   className = 'h-56 shrink-0',
 }: {
   loading: boolean;
   rows: SpareStockPlantMaterialRow[];
+  total: number;
+  page: number;
+  pageSize: number;
+  onPage: (n: number | ((p: number) => number)) => void;
   className?: string;
 }) {
   const sort = useTableSort<
@@ -1195,11 +1089,37 @@ function PlantMaterialTable({
     | 'closing'
   >({ key: 'closing', dir: 'desc' });
   const sorted = useMemo(() => sort.sorted(rows, (row, key) => row[key]), [rows, sort]);
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
   return (
     <ScrollTableCard
       className={className}
-      title={`Stock by plant + part (${rows.length.toLocaleString()})`}
+      title={`Stock by plant + part (${total.toLocaleString()})`}
+      extra={
+        totalPages > 1 ? (
+          <div className="flex items-center gap-1 text-[11px] text-slate-600">
+            <button
+              type="button"
+              className="rounded border border-slate-200 bg-white px-1.5 py-0.5 disabled:opacity-40"
+              disabled={page <= 1 || loading}
+              onClick={() => onPage((p) => Math.max(1, p - 1))}
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+            </button>
+            <span>
+              {page} / {totalPages}
+            </span>
+            <button
+              type="button"
+              className="rounded border border-slate-200 bg-white px-1.5 py-0.5 disabled:opacity-40"
+              disabled={page >= totalPages || loading}
+              onClick={() => onPage((p) => p + 1)}
+            >
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        ) : null
+      }
     >
       <AdminTable className="w-full min-w-[760px] border-collapse text-left">
         <AdminThead>

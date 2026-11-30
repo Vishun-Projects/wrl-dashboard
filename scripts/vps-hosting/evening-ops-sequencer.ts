@@ -254,7 +254,7 @@ async function collectInventory(code: string, today: string): Promise<Inventory>
   const systemd: string[] = [];
 
   syncWorkers.push(
-    'Daemon: every 3 min (SYNC_INTERVAL_MS=180000) — ARCP / TE / Athena / cancelled register; calls OFF by default'
+    'Daytime sync: 08:00 IST morning cron (TE/Athena/ARCP/mirror/…); 3-min daemon disabled; calls midnight-only'
   );
   syncWorkers.push('Calls register: once daily 00:00 IST (midnight-calls-sync.sh)');
   syncWorkers.push('Nightly non-calls: ~02:30 IST (athena / attendance / user-locations / cancelled register)');

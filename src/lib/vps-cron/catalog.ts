@@ -105,8 +105,8 @@ export const VPS_CRON_CATALOG: readonly VpsCronJobDef[] = [
   },
   {
     id: 'morning_cancelled_compressor_sync',
-    label: 'Morning cancelled + compressor barcodes sync',
-    schedule: '08:00 IST daily (once; not in 3‑min daemon)',
+    label: 'Morning sync (TE / Athena / ARCP / mirror / defective / cancelled / barcodes)',
+    schedule: '08:00 IST daily (replaces 3‑min daemon)',
     script: 'morning-cancelled-compressor-sync.sh',
   },
 ] as const;

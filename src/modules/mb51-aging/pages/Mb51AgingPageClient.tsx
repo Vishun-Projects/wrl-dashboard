@@ -1378,7 +1378,7 @@ export default function Mb51AgingPageClient() {
         'Material doc',
         'Movement type',
         'Movement text',
-        'Text',
+        'Call No',
         'Receipt posting date',
         'Receipt qty',
         'Qty in stock (FIFO)',
@@ -2230,7 +2230,7 @@ export default function Mb51AgingPageClient() {
                       <th>Description</th>
                       <th>Material doc</th>
                       <th>Mov. type</th>
-                      <th>Text</th>
+                      <th>Call No</th>
                       <th>Receipt posting date</th>
                       <th className="n">Receipt qty</th>
                       <th className="n">Qty in stock (FIFO)</th>

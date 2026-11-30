@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   parallelAppClients,
   withAppClient,
@@ -27,6 +30,7 @@ import type {
   SpareStockPartRow,
   SpareStockPlantMaterialRow,
   SpareStockRowsResponse,
+  SpareStockAggStatus,
   SpareStockSummaryResponse,
   SpareStockTxnType,
   SpareStockUnmappedMvt,
@@ -42,23 +46,58 @@ export type SpareStockDashFilters = {
   allowedPlants: string[] | null;
 };
 
-/** Mapped clean ledger: debit/credit blank-location rule already applied. */
-const STOCK_FROM = `
-  FROM (
-    SELECT
-      c.plant,
-      c.supplier,
-      c.material,
-      c.material_description,
-      c.uom,
-      c.posting_date,
-      c.qty,
-      map.kind,
-      map.effect
-    FROM spare_stock_mvt_clean c
-    INNER JOIN spare_stock_mvt_map map ON map.mvt = c.mvt
-  ) stock
-`;
+/**
+ * Pre-aggregated blank-SLOC × mapped MvT daily buckets (see ensureSpareStockDaily).
+ * `qty` is already sum(abs(line qty)) — KPI_SELECT still uses ABS(qty) safely.
+ */
+const STOCK_FROM = `FROM spare_stock_mvt_daily stock`;
+
+/** Process-local: skip meta round-trip after a successful rebuild/check. */
+let dailyReady: {
+  importId: string;
+  movementCount: number;
+  plantMaterialCount: number;
+} | null = null;
+let unmappedCache: { importId: string; rows: SpareStockUnmappedMvt[] } | null = null;
+
+const AGG_PROGRESS_PATH = path.join(os.tmpdir(), 'fast-close-spare-stock-agg-progress.json');
+
+let aggProgress: SpareStockAggStatus = {
+  status: 'idle',
+  importId: '',
+  done: 0,
+  total: 0,
+  percent: 0,
+  label: '',
+};
+
+function setAggProgress(patch: Partial<SpareStockAggStatus>): void {
+  aggProgress = { ...aggProgress, ...patch };
+  if (aggProgress.total > 0) {
+    aggProgress.percent = Math.min(
+      100,
+      Math.round((100 * aggProgress.done) / aggProgress.total)
+    );
+  } else {
+    aggProgress.percent = aggProgress.status === 'ready' ? 100 : 0;
+  }
+  try {
+    fs.writeFileSync(AGG_PROGRESS_PATH, JSON.stringify(aggProgress));
+  } catch {
+    /* best-effort for UI polls across route isolates */
+  }
+}
+
+export function getSpareStockAggStatus(): SpareStockAggStatus {
+  try {
+    const raw = fs.readFileSync(AGG_PROGRESS_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as SpareStockAggStatus;
+    if (parsed && typeof parsed.status === 'string') return parsed;
+  } catch {
+    /* fall through */
+  }
+  return { ...aggProgress };
+}
 
 /**
  * Opening: if start ≤ 2025-01-31 → 0 + in-period 561; else all 561 + non-opening
@@ -285,28 +324,43 @@ ON CONFLICT (mvt) DO UPDATE
 SET kind = EXCLUDED.kind,
     effect = EXCLUDED.effect`;
 
+/** Latest MB51 aging import, blank Storage Location only (Spare Stock source). */
 const MVT_CLEAN_VIEW_DDL = `
 CREATE OR REPLACE VIEW spare_stock_mvt_clean AS
-WITH tagged AS (
-  SELECT
-    m.row_key, m.import_id, m.plant, m.mat_doc, m.doc_date, m.posting_date, m.material,
-    m.material_description, m.location, m.uom, m.qty, m.lc_amount, m.mvt, m.mvt_text,
-    m.txn_type, m.batch, m.entry_date, m.entry_time, m.sap_user, m.material_group,
-    m.customer, m.header_text, m.call_no, m.mat_yr, m.order_no, m.supplier,
-    BOOL_OR(m.qty > 0) OVER w AS has_pos,
-    BOOL_OR(m.qty < 0) OVER w AS has_neg
-  FROM spare_stock_movements m
-  WINDOW w AS (
-    PARTITION BY m.plant, m.mat_doc, m.material, ABS(m.qty), m.mvt
-  )
-)
 SELECT
-  row_key, import_id, plant, mat_doc, doc_date, posting_date, material, material_description,
-  location, uom, qty, lc_amount, mvt, mvt_text, txn_type, batch, entry_date, entry_time,
-  sap_user, material_group, customer, header_text, call_no, mat_yr, order_no, supplier
-FROM tagged
-WHERE NOT (has_pos AND has_neg)
-   OR NULLIF(TRIM(COALESCE(location, '')), '') IS NULL`;
+  (r.import_id::text || ':' || r.seq_order::text) AS row_key,
+  r.import_id,
+  r.plant,
+  NULLIF(r.material_document, '') AS mat_doc,
+  NULL::date AS doc_date,
+  r.posting_date,
+  r.material,
+  r.material_description,
+  r.storage_location AS location,
+  r.uom,
+  r.qty,
+  r.amt_in_loc_cur AS lc_amount,
+  r.movement_type AS mvt,
+  r.movement_type_text AS mvt_text,
+  ''::text AS txn_type,
+  ''::text AS batch,
+  NULL::date AS entry_date,
+  NULL::text AS entry_time,
+  ''::text AS sap_user,
+  r.material_group,
+  ''::text AS customer,
+  ''::text AS header_text,
+  NULLIF(btrim(r.item_text), '') AS call_no,
+  NULL::text AS mat_yr,
+  NULL::text AS order_no,
+  NULLIF(r.vendor, '') AS supplier
+FROM mb51_aging_rows r
+WHERE r.import_id = (
+  SELECT id FROM mb51_aging_imports ORDER BY imported_at DESC NULLS LAST LIMIT 1
+)
+  AND btrim(COALESCE(r.storage_location, '')) = ''`;
+
+let mvtMapReady = false;
 
 const REPLACE_CONFLICT = `ON CONFLICT (row_key) DO UPDATE SET
   import_id = EXCLUDED.import_id,
@@ -407,9 +461,278 @@ async function ensureStaging(client: Queryable): Promise<void> {
 }
 
 async function ensureMvtMap(client: Queryable): Promise<void> {
+  if (mvtMapReady) return;
+  // No ALTER TABLE / CREATE INDEX here — those lock mb51_aging_rows against live SELECTs
+  // (lock timeout on every cold ensure). Column + idx_mb51_aging_rows_spare_blank_sloc
+  // live in schema SQL / one-shot ops, not the request path.
   await client.query(MVT_MAP_TABLE_DDL);
   await client.query(MVT_MAP_SEED_SQL);
-  await client.query(MVT_CLEAN_VIEW_DDL);
+
+  const typ = await client.query<{ typ: string | null }>(`
+    SELECT format_type(a.atttypid, a.atttypmod) AS typ
+    FROM pg_attribute a
+    JOIN pg_class c ON c.oid = a.attrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = 'spare_stock_mvt_clean'
+      AND a.attname = 'import_id'
+      AND a.attnum > 0
+      AND NOT a.attisdropped
+    LIMIT 1
+  `);
+  const existing = typ.rows[0]?.typ ?? null;
+  if (existing === 'uuid') {
+    // View already correct — do not CREATE OR REPLACE (AccessExclusiveLock vs long SELECTs).
+    mvtMapReady = true;
+    return;
+  }
+  if (existing === 'bigint') {
+    await client.query(`DROP VIEW IF EXISTS spare_stock_mvt_clean`);
+  }
+  try {
+    await client.query(MVT_CLEAN_VIEW_DDL);
+  } catch (err) {
+    const code = (err as { code?: string }).code;
+    if (code === '42P16') {
+      await client.query(`DROP VIEW IF EXISTS spare_stock_mvt_clean`);
+      await client.query(MVT_CLEAN_VIEW_DDL);
+    } else if (code === '42P07' || code === '23505') {
+      /* concurrent create won */
+    } else {
+      throw err;
+    }
+  }
+  mvtMapReady = true;
+}
+
+/**
+ * Daily buckets must already exist (schema SQL / scripts/ops/rebuild-spare-stock-daily.ts).
+ * No CREATE/ALTER/INDEX on the request path — that locks and 55P03's against live SELECTs.
+ */
+async function countPlantMaterialGroups(
+  client: Queryable,
+  importId: string
+): Promise<number> {
+  const { rows } = await client.query<{ n: string }>(
+    `
+    SELECT COUNT(*)::text AS n
+    FROM (
+      SELECT 1
+      FROM spare_stock_mvt_daily stock
+      WHERE stock.import_id = $1::uuid
+        ${STOCK_EXCLUDE_DEFECTIVE}
+      GROUP BY plant, material
+    ) t
+    `,
+    [importId]
+  );
+  return Number(rows[0]?.n) || 0;
+}
+
+async function ensureSpareStockDaily(
+  client: Queryable
+): Promise<{ importId: string; movementCount: number; plantMaterialCount: number }> {
+  const latest = await client.query<{ id: string }>(
+    `SELECT id::text AS id FROM mb51_aging_imports ORDER BY imported_at DESC NULLS LAST LIMIT 1`
+  );
+  const importId = latest.rows[0]?.id;
+  if (!importId) return { importId: '', movementCount: 0, plantMaterialCount: 0 };
+  if (dailyReady?.importId === importId) {
+    setAggProgress({
+      status: 'ready',
+      importId,
+      done: 1,
+      total: 1,
+      percent: 100,
+      label: 'Aggregate ready',
+    });
+    return dailyReady;
+  }
+
+  let meta: { rows: Array<{ movement_count: string }> };
+  try {
+    meta = await client.query<{ movement_count: string }>(
+      `SELECT movement_count::text AS movement_count
+       FROM spare_stock_agg_meta WHERE import_id = $1::uuid`,
+      [importId]
+    );
+  } catch (err) {
+    const code = (err as { code?: string }).code;
+    if (code === '42P01') {
+      throw new Error(
+        'Spare stock daily aggregate is missing. Run: npx tsx scripts/ops/rebuild-spare-stock-daily.ts'
+      );
+    }
+    throw err;
+  }
+
+  if (meta.rows[0]) {
+    // Trust meta — do not SUM/COUNT the whole daily table on every cold process boot.
+    const movementCount = Number(meta.rows[0].movement_count) || 0;
+    dailyReady = {
+      importId,
+      movementCount,
+      plantMaterialCount: 0, // filled in parallel with summary queries
+    };
+    setAggProgress({
+      status: 'ready',
+      importId,
+      done: 1,
+      total: 1,
+      percent: 100,
+      label: 'Aggregate ready',
+    });
+    return dailyReady;
+  }
+
+  setAggProgress({
+    status: 'running',
+    importId,
+    done: 0,
+    total: 1,
+    percent: 0,
+    label: 'Waiting for rebuild lock…',
+  });
+
+  // Serialize rebuilds across concurrent summary/rows.
+  await client.query(`SELECT pg_advisory_lock(87231501)`);
+  try {
+    const again = await client.query<{ n: string }>(
+      `SELECT COALESCE(SUM(line_count), 0)::text AS n
+       FROM spare_stock_mvt_daily WHERE import_id = $1::uuid`,
+      [importId]
+    );
+    const againLines = Number(again.rows[0]?.n) || 0;
+    if (againLines > 0) {
+      await client.query(
+        `INSERT INTO spare_stock_agg_meta (import_id, movement_count)
+         VALUES ($1::uuid, $2)
+         ON CONFLICT (import_id) DO UPDATE SET movement_count = EXCLUDED.movement_count`,
+        [importId, againLines]
+      );
+      const plantMaterialCount = await countPlantMaterialGroups(client, importId);
+      dailyReady = { importId, movementCount: againLines, plantMaterialCount };
+      setAggProgress({
+        status: 'ready',
+        importId,
+        done: 1,
+        total: 1,
+        percent: 100,
+        label: 'Aggregate ready',
+      });
+      return dailyReady;
+    }
+
+    const plants = await client.query<{ plant: string }>(
+      `
+      SELECT DISTINCT r.plant
+      FROM mb51_aging_rows r
+      INNER JOIN spare_stock_mvt_map map ON map.mvt = r.movement_type
+      WHERE r.import_id = $1::uuid
+        AND BTRIM(COALESCE(r.storage_location, '')) = ''
+        AND r.material IS DISTINCT FROM '${DEFECTIVE_COMPRESSOR_MATERIAL}'
+        AND r.plant IS NOT NULL AND r.plant <> ''
+      ORDER BY r.plant
+      `,
+      [importId]
+    );
+    const plantList = plants.rows.map((r) => r.plant);
+    setAggProgress({
+      status: 'running',
+      importId,
+      done: 0,
+      total: Math.max(plantList.length, 1),
+      percent: 0,
+      label: `Building aggregate (0 / ${plantList.length} plants)…`,
+    });
+
+    await client.query(`DELETE FROM spare_stock_mvt_daily`);
+    await client.query(`DELETE FROM spare_stock_agg_meta`);
+
+    // effect not in PK — aggregate with MAX(effect) so one kind cannot emit two PK rows.
+    const insertSql = `
+      INSERT INTO spare_stock_mvt_daily (
+        import_id, plant, supplier, material, material_description, uom,
+        posting_date, kind, effect, qty, line_count
+      )
+      SELECT
+        r.import_id,
+        r.plant,
+        COALESCE(NULLIF(BTRIM(r.vendor), ''), ''),
+        r.material,
+        MIN(r.material_description),
+        COALESCE(NULLIF(BTRIM(r.uom), ''), ''),
+        r.posting_date,
+        map.kind,
+        MAX(map.effect),
+        SUM(ABS(r.qty)),
+        COUNT(*)::bigint
+      FROM mb51_aging_rows r
+      INNER JOIN spare_stock_mvt_map map ON map.mvt = r.movement_type
+      WHERE r.import_id = $1::uuid
+        AND r.plant = $2
+        AND BTRIM(COALESCE(r.storage_location, '')) = ''
+        AND r.material IS DISTINCT FROM '${DEFECTIVE_COMPRESSOR_MATERIAL}'
+        AND r.material IS NOT NULL AND r.material <> ''
+        AND r.posting_date IS NOT NULL
+      GROUP BY
+        r.import_id,
+        r.plant,
+        COALESCE(NULLIF(BTRIM(r.vendor), ''), ''),
+        r.material,
+        COALESCE(NULLIF(BTRIM(r.uom), ''), ''),
+        r.posting_date,
+        map.kind
+      ON CONFLICT (import_id, plant, supplier, material, uom, posting_date, kind) DO UPDATE SET
+        qty = spare_stock_mvt_daily.qty + EXCLUDED.qty,
+        line_count = spare_stock_mvt_daily.line_count + EXCLUDED.line_count,
+        effect = EXCLUDED.effect,
+        material_description = COALESCE(EXCLUDED.material_description, spare_stock_mvt_daily.material_description)
+    `;
+
+    for (let i = 0; i < plantList.length; i++) {
+      const plant = plantList[i]!;
+      await client.query(insertSql, [importId, plant]);
+      setAggProgress({
+        status: 'running',
+        importId,
+        done: i + 1,
+        total: plantList.length,
+        label: `Building aggregate (${i + 1} / ${plantList.length} plants) · ${plant}`,
+      });
+    }
+
+    const counted = await client.query<{ n: string }>(
+      `SELECT COALESCE(SUM(line_count), 0)::text AS n FROM spare_stock_mvt_daily WHERE import_id = $1::uuid`,
+      [importId]
+    );
+    const movementCount = Number(counted.rows[0]?.n) || 0;
+    await client.query(
+      `INSERT INTO spare_stock_agg_meta (import_id, movement_count) VALUES ($1::uuid, $2)`,
+      [importId, movementCount]
+    );
+    const plantMaterialCount = await countPlantMaterialGroups(client, importId);
+    dailyReady = { importId, movementCount, plantMaterialCount };
+    unmappedCache = null;
+    optionsCache = null;
+    setAggProgress({
+      status: 'ready',
+      importId,
+      done: plantList.length,
+      total: Math.max(plantList.length, 1),
+      percent: 100,
+      label: `Aggregate ready · ${movementCount.toLocaleString()} movements`,
+    });
+    return dailyReady;
+  } catch (err) {
+    setAggProgress({
+      status: 'error',
+      label: err instanceof Error ? err.message : 'Aggregate rebuild failed',
+    });
+    throw err;
+  } finally {
+    await client.query(`SELECT pg_advisory_unlock(87231501)`);
+  }
 }
 
 export async function purgeStaleSpareStockStaging(): Promise<void> {
@@ -773,193 +1096,266 @@ function mapLastImport(r: {
   };
 }
 
+/** Options are tiny; scanning 2M clean rows every page open is not. Cache per latest import. */
+let optionsCache: {
+  key: string;
+  value: SpareStockOptionsResponse;
+} | null = null;
+
 export async function fetchSpareStockOptions(
   allowedPlants: string[] | null
 ): Promise<SpareStockOptionsResponse> {
   const restrict = allowedPlants != null;
-  const plantClause = restrict ? 'WHERE plant = ANY($1::text[])' : '';
-  const params = restrict ? [allowedPlants] : [];
+  const plantFilter = restrict ? 'AND r.plant = ANY($2::text[])' : '';
 
-  const [plants, suppliers, materials, uoms] = await parallelAppClients([
-    (client) =>
-      client.query<{ plant: string }>(
-        `
-        SELECT DISTINCT plant
-        FROM spare_stock_movements
-        ${plantClause}
-        ORDER BY plant
-        `,
-        params
-      ),
-    (client) =>
-      client.query<{ supplier: string }>(
-        `
-        SELECT DISTINCT supplier
-        FROM spare_stock_movements
-        ${plantClause}
-        ${restrict ? 'AND' : 'WHERE'} supplier IS NOT NULL AND supplier <> ''
-        ORDER BY supplier
-        `,
-        params
-      ),
-    (client) =>
-      client.query<{ material: string; material_description: string | null }>(
-        `
-        SELECT material, MIN(material_description) AS material_description
-        FROM spare_stock_movements
-        ${plantClause}
-        ${restrict ? 'AND' : 'WHERE'} material IS NOT NULL AND material <> ''
-        GROUP BY material
-        ORDER BY material
-        `,
-        params
-      ),
-    (client) =>
-      client.query<{ uom: string }>(
-        `
-        SELECT DISTINCT uom
-        FROM spare_stock_movements
-        ${plantClause}
-        ${restrict ? 'AND' : 'WHERE'} uom IS NOT NULL AND btrim(uom) <> ''
-        ORDER BY uom
-        `,
-        params
-      ),
-  ]);
+  return withAppClient(
+    async (client) => {
+      await ensureMvtMap(client);
 
-  const plantCodes = plants.rows.map((r) => r.plant);
-  const supplierCodes = suppliers.rows.map((r) => r.supplier);
-  const [plantLabels, supplierLabels] = await Promise.all([
-    spareStockPlantLabels(plantCodes),
-    spareStockSupplierLabels(supplierCodes),
-  ]);
+      const latest = await client.query<{ id: string }>(
+        `SELECT id::text AS id FROM mb51_aging_imports ORDER BY imported_at DESC NULLS LAST LIMIT 1`
+      );
+      const importId = latest.rows[0]?.id ?? '';
+      const cacheKey = `${importId}|${restrict ? (allowedPlants ?? []).join(',') : '*'}`;
+      if (optionsCache?.key === cacheKey) return optionsCache.value;
 
-  return {
-    plants: plantCodes.map((p) => ({ value: p, label: plantLabels.get(p) ?? p })),
-    suppliers: supplierCodes.map((s) => ({ value: s, label: supplierLabels.get(s) ?? s })),
-    materials: materials.rows.map((r) => ({
-      value: r.material,
-      label: r.material_description ? `${r.material} — ${r.material_description}` : r.material,
-    })),
-    uoms: uoms.rows.map((r) => r.uom),
-  };
+      // Bound import_id as $1 so the blank-SLOC partial index can be used — no full CTE dump.
+      const params: unknown[] = restrict ? [importId, allowedPlants] : [importId];
+      const baseWhere = `
+        r.import_id = $1::uuid
+        AND btrim(COALESCE(r.storage_location, '')) = ''
+        ${plantFilter}
+      `;
+
+      const plants = await client.query<{ plant: string }>(
+        `
+        SELECT DISTINCT r.plant
+        FROM mb51_aging_rows r
+        WHERE ${baseWhere}
+          AND r.plant IS NOT NULL AND r.plant <> ''
+        ORDER BY r.plant
+        `,
+        params
+      );
+      const suppliers = await client.query<{ supplier: string }>(
+        `
+        SELECT DISTINCT r.vendor AS supplier
+        FROM mb51_aging_rows r
+        WHERE ${baseWhere}
+          AND r.vendor IS NOT NULL AND r.vendor <> ''
+        ORDER BY r.vendor
+        `,
+        params
+      );
+      const materials = await client.query<{
+        material: string;
+        material_description: string | null;
+      }>(
+        `
+        SELECT r.material, MIN(r.material_description) AS material_description
+        FROM mb51_aging_rows r
+        WHERE ${baseWhere}
+          AND r.material IS NOT NULL AND r.material <> ''
+        GROUP BY r.material
+        ORDER BY r.material
+        `,
+        params
+      );
+      const uoms = await client.query<{ uom: string }>(
+        `
+        SELECT DISTINCT r.uom
+        FROM mb51_aging_rows r
+        WHERE ${baseWhere}
+          AND r.uom IS NOT NULL AND btrim(r.uom) <> ''
+        ORDER BY r.uom
+        `,
+        params
+      );
+
+      const plantCodes = plants.rows.map((r) => r.plant);
+      const supplierCodes = suppliers.rows.map((r) => r.supplier);
+      const [plantLabels, supplierLabels] = await Promise.all([
+        spareStockPlantLabels(plantCodes),
+        spareStockSupplierLabels(supplierCodes),
+      ]);
+
+      const value: SpareStockOptionsResponse = {
+        plants: plantCodes.map((p) => ({ value: p, label: plantLabels.get(p) ?? p })),
+        suppliers: supplierCodes.map((s) => ({
+          value: s,
+          label: supplierLabels.get(s) ?? s,
+        })),
+        materials: materials.rows.map((r) => ({
+          value: r.material,
+          label: r.material_description
+            ? `${r.material} — ${r.material_description}`
+            : r.material,
+        })),
+        uoms: uoms.rows.map((r) => r.uom),
+      };
+      optionsCache = { key: cacheKey, value };
+      return value;
+    },
+    { statementTimeoutMs: appDatabaseBulkStatementTimeoutMs() }
+  );
 }
 
 export async function fetchSpareStockSummary(
-  filters: SpareStockDashFilters
+  filters: SpareStockDashFilters & { balancePage?: number; balancePageSize?: number }
 ): Promise<SpareStockSummaryResponse> {
-  const scope = buildScopeWhere(filters, 3);
+  // $1/$2 dates, $3 import_id, $4+ scope filters — scan daily buckets, not 2M raw lines.
+  const scope = buildScopeWhere(filters, 4);
   const kpi = bindKpiSql(KPI_SELECT, 1);
+  const balancePage = Math.max(1, filters.balancePage ?? 1);
+  const balancePageSize = Math.min(200, Math.max(1, filters.balancePageSize ?? 50));
+  const balanceOffset = (balancePage - 1) * balancePageSize;
+  const limitPh = `$${scope.next}`;
+  const offsetPh = `$${scope.next + 1}`;
+  const bulkOpts = { statementTimeoutMs: appDatabaseBulkStatementTimeoutMs() };
 
-  await withAppClient(async (client) => {
+  const { importId, movementCount } = await withAppClient(async (client) => {
     await ensureMvtMap(client);
-    await ensureResolvedCallNos(client);
-  });
-  const kpiValues = [filters.startDate, filters.endDate, ...scope.values];
+    return ensureSpareStockDaily(client);
+  }, bulkOpts);
 
-  const [kpiRes, topRes, plantMatRes, branchRes, franchiseeRes, lastRes] = await parallelAppClients([
-    (client) =>
-      client.query<{ opening: string; received: string; issued: string; consumption: string }>(
-        `
-        SELECT ${kpi.sql}
-        ${STOCK_FROM}
-        WHERE ${scope.sql}
-          ${STOCK_EXCLUDE_DEFECTIVE}
-        `,
-        kpiValues
-      ),
-    (client) =>
-      client.query<{ material: string; material_description: string | null; qty: string }>(
-        `
-        SELECT material, MIN(material_description) AS material_description, SUM(ABS(qty)) AS qty
-        ${STOCK_FROM}
-        WHERE ${scope.sql}
-          ${STOCK_EXCLUDE_DEFECTIVE}
-          AND kind = 'consumption'
-          AND posting_date BETWEEN $1 AND $2
-        GROUP BY material
-        ORDER BY SUM(ABS(qty)) DESC
-        LIMIT 20
-        `,
-        kpiValues
-      ),
-    (client) =>
-      client.query<{
-        plant: string;
-        material: string;
-        material_description: string | null;
-        uom: string | null;
-        opening: string;
-        received: string;
-        issued: string;
-        consumption: string;
-      }>(
-        `
-        SELECT plant, material,
-               MIN(material_description) AS material_description,
-               MIN(NULLIF(TRIM(uom), '')) AS uom,
-               ${kpi.sql}
-        ${STOCK_FROM}
-        WHERE ${scope.sql}
-          ${STOCK_EXCLUDE_DEFECTIVE}
-        GROUP BY plant, material
-        ORDER BY plant, material
-        `,
-        kpiValues
-      ),
-    (client) =>
-      client.query<{
-        plant: string;
-        opening: string;
-        received: string;
-        issued: string;
-        consumption: string;
-      }>(
-        `
-        SELECT plant, ${kpi.sql}
-        ${STOCK_FROM}
-        WHERE ${scope.sql}
-          ${STOCK_EXCLUDE_DEFECTIVE}
-        GROUP BY plant
-        ORDER BY plant
-        `,
-        kpiValues
-      ),
-    (client) =>
-      client.query<{
-        supplier: string;
-        opening: string;
-        received: string;
-        issued: string;
-        consumption: string;
-      }>(
-        `
-        SELECT COALESCE(NULLIF(supplier, ''), '(blank)') AS supplier, ${kpi.sql}
-        ${STOCK_FROM}
-        WHERE ${scope.sql}
-          ${STOCK_EXCLUDE_DEFECTIVE}
-        GROUP BY COALESCE(NULLIF(supplier, ''), '(blank)')
-        ORDER BY 1
-        `,
-        kpiValues
-      ),
-    (client) =>
-      client.query<{
-        file_name: string;
-        parsed: number;
-        inserted: number;
-        duplicates: number;
-        skipped: number;
-        imported_at: Date;
-      }>(
-        `
-        SELECT file_name, parsed, inserted, duplicates, skipped, imported_at
-        FROM spare_stock_imports
-        ORDER BY imported_at DESC
-        LIMIT 1
-        `
-      ),
-  ]);
+  setAggProgress({
+    status: 'running',
+    importId,
+    done: 0,
+    total: 5,
+    percent: 0,
+    label: 'Computing stock totals…',
+  });
+
+  const kpiValues = [filters.startDate, filters.endDate, importId, ...scope.values];
+  const plantMatValues = [...kpiValues, balancePageSize, balanceOffset];
+  const stockWhere = `
+    WHERE stock.import_id = $3::uuid
+      AND ${scope.sql}
+      ${STOCK_EXCLUDE_DEFECTIVE}
+  `;
+
+  type KpiRow = {
+    opening: string;
+    received: string;
+    issued: string;
+    consumption: string;
+  };
+
+  // Parallel pool clients — All Time used to run these 5 serially (~1 min).
+  const [kpiRes, topRes, plantMatRes, branchRes, franchiseeRes, lastRes, plantMaterialCount] =
+    await parallelAppClients(
+      [
+        (client) =>
+          client.query<KpiRow>(
+            `SELECT ${kpi.sql} ${STOCK_FROM} ${stockWhere}`,
+            kpiValues
+          ),
+        (client) =>
+          client.query<{
+            material: string;
+            material_description: string | null;
+            qty: string;
+          }>(
+            `
+            SELECT material, MIN(material_description) AS material_description, SUM(ABS(qty)) AS qty
+            ${STOCK_FROM}
+            ${stockWhere}
+              AND kind = 'consumption'
+              AND posting_date BETWEEN $1 AND $2
+            GROUP BY material
+            ORDER BY SUM(ABS(qty)) DESC
+            LIMIT 20
+            `,
+            kpiValues
+          ),
+        (client) =>
+          client.query<
+            {
+              plant: string;
+              material: string;
+              material_description: string | null;
+              uom: string | null;
+            } & KpiRow
+          >(
+            `
+            SELECT plant, material,
+                   MIN(material_description) AS material_description,
+                   MIN(NULLIF(TRIM(uom), '')) AS uom,
+                   ${kpi.sql}
+            ${STOCK_FROM}
+            ${stockWhere}
+            GROUP BY plant, material
+            ORDER BY plant, material
+            LIMIT ${limitPh} OFFSET ${offsetPh}
+            `,
+            plantMatValues
+          ),
+        (client) =>
+          client.query<{ plant: string } & KpiRow>(
+            `
+            SELECT plant, ${kpi.sql}
+            ${STOCK_FROM}
+            ${stockWhere}
+            GROUP BY plant
+            ORDER BY plant
+            `,
+            kpiValues
+          ),
+        (client) =>
+          client.query<{ supplier: string } & KpiRow>(
+            `
+            SELECT COALESCE(NULLIF(supplier, ''), '(blank)') AS supplier, ${kpi.sql}
+            ${STOCK_FROM}
+            ${stockWhere}
+            GROUP BY COALESCE(NULLIF(supplier, ''), '(blank)')
+            ORDER BY 1
+            `,
+            kpiValues
+          ),
+        (client) =>
+          client.query<{
+            file_name: string;
+            parsed: number;
+            inserted: number;
+            duplicates: number;
+            skipped: number;
+            imported_at: Date;
+          }>(
+            `
+            SELECT
+              file_name,
+              row_count AS parsed,
+              row_count AS inserted,
+              0 AS duplicates,
+              0 AS skipped,
+              imported_at
+            FROM mb51_aging_imports
+            ORDER BY imported_at DESC NULLS LAST
+            LIMIT 1
+            `
+          ),
+        (client) =>
+          dailyReady?.importId === importId && dailyReady.plantMaterialCount > 0
+            ? Promise.resolve(dailyReady.plantMaterialCount)
+            : countPlantMaterialGroups(client, importId),
+      ],
+      bulkOpts
+    );
+
+  if (dailyReady?.importId === importId) {
+    dailyReady = { ...dailyReady, plantMaterialCount };
+  }
+  setAggProgress({
+    status: 'ready',
+    importId,
+    done: 5,
+    total: 5,
+    percent: 100,
+    label: 'Ready',
+  });
+
+  const mappedMovementCount = movementCount;
 
   const mapBreakdown = (
     key: string,
@@ -1007,126 +1403,180 @@ export async function fetchSpareStockSummary(
         ...kpis,
       };
     }),
+    byPlantMaterialTotal: plantMaterialCount || plantMatRes.rows.length,
+    balancePage,
+    balancePageSize,
     byBranch: branchRes.rows.map((r) => mapBreakdown(r.plant, plantLabels.get(r.plant) ?? r.plant, r)),
     byFranchisee: franchiseeRes.rows.map((r) =>
       mapBreakdown(r.supplier, supplierLabels.get(r.supplier) ?? r.supplier, r)
     ),
     lastImport: mapLastImport(lastRes.rows[0]),
+    mappedMovementCount,
   };
 }
 
 export async function fetchSpareStockUnmapped(
   allowedPlants: string[] | null
 ): Promise<SpareStockUnmappedMvt[]> {
-  return withAppClient(async (client) => {
-    await ensureMvtMap(client);
-    const values: unknown[] = [];
-    let plantFilter = '';
-    if (allowedPlants != null) {
-      values.push(allowedPlants);
-      plantFilter = `AND m.plant = ANY($1::text[])`;
-    }
-    const { rows } = await client.query<{
-      mvt: string;
-      mvt_text: string | null;
-      n: string;
-    }>(
-      `
-      SELECT m.mvt, MIN(NULLIF(TRIM(m.mvt_text), '')) AS mvt_text, COUNT(*)::text AS n
-      FROM spare_stock_movements m
-      LEFT JOIN spare_stock_mvt_map map ON map.mvt = m.mvt
-      WHERE map.mvt IS NULL
-        ${plantFilter}
-      GROUP BY m.mvt
-      ORDER BY COUNT(*) DESC, m.mvt
-      `,
-      values
-    );
-    return rows.map(
-      (r): SpareStockUnmappedMvt => ({
-        mvt: r.mvt,
-        mvtText: r.mvt_text ?? '',
-        count: Number(r.n) || 0,
-      })
-    );
-  });
+  return withAppClient(
+    async (client) => {
+      await ensureMvtMap(client);
+      const latest = await client.query<{ id: string }>(
+        `SELECT id::text AS id FROM mb51_aging_imports ORDER BY imported_at DESC NULLS LAST LIMIT 1`
+      );
+      const importId = latest.rows[0]?.id ?? '';
+      const cacheKey = `${importId}|${allowedPlants == null ? '*' : allowedPlants.join(',')}`;
+      if (unmappedCache?.importId === cacheKey) return unmappedCache.rows;
+
+      const values: unknown[] = [importId];
+      let plantFilter = '';
+      if (allowedPlants != null) {
+        values.push(allowedPlants);
+        plantFilter = `AND r.plant = ANY($2::text[])`;
+      }
+      // Distinct MvTs first (cheap-ish), then anti-join map — avoids hashing 2M rows in one GROUP BY.
+      const { rows } = await client.query<{
+        mvt: string;
+        mvt_text: string | null;
+        n: string;
+      }>(
+        `
+        SELECT u.mvt,
+               MIN(NULLIF(TRIM(u.mvt_text), '')) AS mvt_text,
+               SUM(u.n)::text AS n
+        FROM (
+          SELECT r.movement_type AS mvt,
+                 r.movement_type_text AS mvt_text,
+                 COUNT(*)::bigint AS n
+          FROM mb51_aging_rows r
+          WHERE r.import_id = $1::uuid
+            AND BTRIM(COALESCE(r.storage_location, '')) = ''
+            ${plantFilter}
+          GROUP BY r.movement_type, r.movement_type_text
+        ) u
+        LEFT JOIN spare_stock_mvt_map map ON map.mvt = u.mvt
+        WHERE map.mvt IS NULL
+        GROUP BY u.mvt
+        ORDER BY SUM(u.n) DESC, u.mvt
+        `,
+        values
+      );
+      const mapped = rows.map(
+        (r): SpareStockUnmappedMvt => ({
+          mvt: r.mvt,
+          mvtText: r.mvt_text ?? '',
+          count: Number(r.n) || 0,
+        })
+      );
+      unmappedCache = { importId: cacheKey, rows: mapped };
+      return mapped;
+    },
+    { statementTimeoutMs: 60_000 }
+  );
 }
 
 export async function fetchSpareStockRows(
   filters: SpareStockDashFilters & { page: number; pageSize: number }
 ): Promise<SpareStockRowsResponse> {
-  const scope = buildScopeWhere(filters, 3);
+  // $1/$2 dates, $3 import_id, $4+ scope, then limit/offset.
+  const scope = buildScopeWhere(filters, 4);
   const offset = (filters.page - 1) * filters.pageSize;
-  const values = [filters.startDate, filters.endDate, ...scope.values, filters.pageSize, offset];
   const limitPh = `$${scope.next}`;
   const offsetPh = `$${scope.next + 1}`;
 
-  return withAppClient(async (client) => {
-    await ensureResolvedCallNos(client);
-    const countRes = await client.query<{ n: string }>(
-      `
-      SELECT COUNT(*)::text AS n
-      FROM spare_stock_movements
-      WHERE ${scope.sql}
-        AND posting_date BETWEEN $1 AND $2
-      `,
-      [filters.startDate, filters.endDate, ...scope.values]
-    );
-    const { rows } = await client.query<{
-      plant: string;
-      posting_date: Date;
-      mat_doc: string | null;
-      material: string | null;
-      material_description: string | null;
-      uom: string | null;
-      qty: string;
-      mvt: string;
-      txn_type: string;
-      supplier: string | null;
-      call_no: string | null;
-    }>(
-      `
-      SELECT plant, posting_date, mat_doc, material, material_description, uom, qty, mvt, txn_type, supplier,
-             NULLIF(TRIM(resolved_call_no), '') AS call_no
-      FROM spare_stock_movements
-      WHERE ${scope.sql}
-        AND posting_date BETWEEN $1 AND $2
-      ORDER BY posting_date DESC, mat_doc DESC, material
-      LIMIT ${limitPh} OFFSET ${offsetPh}
-      `,
-      values
-    );
+  return withAppClient(
+    async (client) => {
+      await ensureMvtMap(client);
+      const { importId } = await ensureSpareStockDaily(client);
+      const baseValues = [filters.startDate, filters.endDate, importId, ...scope.values];
+      const pageValues = [...baseValues, filters.pageSize, offset];
 
-    const plantLabels = await spareStockPlantLabels(rows.map((r) => r.plant));
+      const rawWhere = `
+        r.import_id = $3::uuid
+        AND BTRIM(COALESCE(r.storage_location, '')) = ''
+        AND r.posting_date BETWEEN $1 AND $2
+        AND ${scope.sql
+          .replace(/\bplant\b/g, 'r.plant')
+          .replace(/\bsupplier\b/g, "COALESCE(NULLIF(BTRIM(r.vendor), ''), '')")
+          .replace(/\bmaterial\b/g, 'r.material')
+          .replace(/\buom\b/g, 'r.uom')}
+      `;
 
-    return {
-      rows: rows.map(
-        (r): SpareStockMovementRow => ({
-          plant: r.plant,
-          plantLabel: plantLabels.get(r.plant) ?? r.plant,
-          postingDate:
-            r.posting_date instanceof Date
-              ? r.posting_date.toISOString().slice(0, 10)
-              : String(r.posting_date).slice(0, 10),
-          matDoc: r.mat_doc ?? '',
-          material: r.material ?? '',
-          materialDescription: r.material_description ?? '',
-          uom: r.uom ?? '',
-          qty: num(r.qty),
-          mvt: r.mvt,
-          txnType: r.txn_type as SpareStockTxnType,
-          supplier: r.supplier ?? '',
-          callNo: r.call_no ?? '',
-        })
-      ),
-      total: Number(countRes.rows[0]?.n) || 0,
-      page: filters.page,
-      pageSize: filters.pageSize,
-    };
-  });
+      // line_count on daily buckets — avoids COUNT(*) over 2M raw rows for All Time.
+      const countRes = await client.query<{ n: string }>(
+        `
+        SELECT COALESCE(SUM(line_count), 0)::text AS n
+        ${STOCK_FROM}
+        WHERE stock.import_id = $3::uuid
+          AND stock.posting_date BETWEEN $1 AND $2
+          AND ${scope.sql}
+          ${STOCK_EXCLUDE_DEFECTIVE}
+        `,
+        baseValues
+      );
+      const total = Number(countRes.rows[0]?.n) || 0;
+
+      const { rows } = await client.query<{
+        plant: string;
+        posting_date: Date;
+        mat_doc: string | null;
+        material: string | null;
+        material_description: string | null;
+        uom: string | null;
+        qty: string;
+        mvt: string;
+        txn_type: string;
+        supplier: string | null;
+        call_no: string | null;
+      }>(
+        `
+        SELECT r.plant, r.posting_date, NULLIF(r.material_document, '') AS mat_doc,
+               r.material, r.material_description, r.uom, r.qty,
+               r.movement_type AS mvt, map.kind AS txn_type,
+               NULLIF(BTRIM(r.vendor), '') AS supplier,
+               NULLIF(BTRIM(r.item_text), '') AS call_no
+        FROM mb51_aging_rows r
+        INNER JOIN spare_stock_mvt_map map ON map.mvt = r.movement_type
+        WHERE ${rawWhere}
+          AND r.material IS DISTINCT FROM '${DEFECTIVE_COMPRESSOR_MATERIAL}'
+        ORDER BY r.posting_date DESC, r.material_document DESC NULLS LAST, r.material
+        LIMIT ${limitPh} OFFSET ${offsetPh}
+        `,
+        pageValues
+      );
+
+      const plantLabels = await spareStockPlantLabels(rows.map((r) => r.plant));
+
+      return {
+        rows: rows.map(
+          (r): SpareStockMovementRow => ({
+            plant: r.plant,
+            plantLabel: plantLabels.get(r.plant) ?? r.plant,
+            postingDate:
+              r.posting_date instanceof Date
+                ? r.posting_date.toISOString().slice(0, 10)
+                : String(r.posting_date).slice(0, 10),
+            matDoc: r.mat_doc ?? '',
+            material: r.material ?? '',
+            materialDescription: r.material_description ?? '',
+            uom: r.uom ?? '',
+            qty: num(r.qty),
+            mvt: r.mvt,
+            txnType: r.txn_type as SpareStockTxnType,
+            supplier: r.supplier ?? '',
+            callNo: r.call_no ?? '',
+          })
+        ),
+        total,
+        page: filters.page,
+        pageSize: filters.pageSize,
+      };
+    },
+    { statementTimeoutMs: appDatabaseBulkStatementTimeoutMs() }
+  );
 }
 
-const CALL_KEY = `COALESCE(NULLIF(TRIM(resolved_call_no), ''), '(no call)')`;
+const CALL_KEY = `COALESCE(NULLIF(TRIM(call_no), ''), '(no call)')`;
 const SUPPLIER_KEY = `COALESCE(NULLIF(supplier, ''), '(blank)')`;
 
 /** Compressor consumption vs 2303393 defective receipts, matched on call number. */
@@ -1137,7 +1587,7 @@ export async function fetchDefectiveCompressorReport(
   const values = [filters.startDate, filters.endDate, ...scope.values];
 
   return withAppClient(async (client) => {
-    await ensureResolvedCallNos(client);
+    await ensureMvtMap(client);
     const { rows } = await client.query<{
       plant: string;
       call_no: string;
@@ -1148,7 +1598,12 @@ export async function fetchDefectiveCompressorReport(
       received: string;
     }>(
       `
-      WITH cons AS (
+      WITH stock AS (
+        SELECT c.*, map.kind
+        FROM spare_stock_mvt_clean c
+        INNER JOIN spare_stock_mvt_map map ON map.mvt = c.mvt
+      ),
+      cons AS (
         SELECT
           plant,
           ${CALL_KEY} AS call_no,
@@ -1156,9 +1611,9 @@ export async function fetchDefectiveCompressorReport(
           SUM(ABS(qty)) AS consumed,
           MIN(material) AS material,
           MIN(material_description) AS material_description
-        FROM spare_stock_movements
+        FROM stock
         WHERE ${scope.sql}
-          AND txn_type = 'consumption'
+          AND kind = 'consumption'
           AND material IS DISTINCT FROM '${DEFECTIVE_COMPRESSOR_MATERIAL}'
           AND material_group ILIKE 'COMPRES%'
           AND posting_date BETWEEN $1 AND $2
@@ -1170,10 +1625,10 @@ export async function fetchDefectiveCompressorReport(
           ${CALL_KEY} AS call_no,
           ${SUPPLIER_KEY} AS supplier,
           SUM(ABS(qty)) AS received
-        FROM spare_stock_movements
+        FROM stock
         WHERE ${scope.sql}
           AND material = '${DEFECTIVE_COMPRESSOR_MATERIAL}'
-          AND txn_type = 'receipt'
+          AND kind = 'receipt'
           AND posting_date BETWEEN $1 AND $2
         GROUP BY plant, ${CALL_KEY}, ${SUPPLIER_KEY}
       )

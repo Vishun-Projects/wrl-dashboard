@@ -4,7 +4,7 @@ export function sanitizeUserFacingMessage(message: string): string {
   let text = message.trim();
 
   if (/timeout expired/i.test(text) || /statement timeout/i.test(text)) {
-    return 'The request took too long. Try a shorter date range, or leave ASP breakdown off and retry.';
+    return 'The request took too long. Please retry — if it keeps failing, contact ops.';
   }
 
   const sqlInner = text.match(/SqlException:\s*([^\n]+)/i)?.[1];
