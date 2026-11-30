@@ -87,7 +87,7 @@ describe('resolveImportDir', () => {
     expect(
       resolveImportDir({
         MIS_CLIENT_IMPORT_DIR: '/opt/wrl/shared/mis-client-import',
-      } as NodeJS.ProcessEnv)
+      } as unknown as NodeJS.ProcessEnv)
     ).toBe('/opt/wrl/shared/mis-client-import');
   });
 
