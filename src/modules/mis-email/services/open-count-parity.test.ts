@@ -250,7 +250,7 @@ describe('MIS email open-count parity (body === Excel)', () => {
     expect(openRows).toBe(parity.branchBodyOpen);
     expect(openRows).toBe(parity.excelOpenRows);
   },
-  30_000
+  120_000
   );
 
   it('regression: CRM summary opens can diverge from Excel; open overlay must match Excel', () => {

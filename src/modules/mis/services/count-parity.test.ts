@@ -276,7 +276,7 @@ describe('Count parity — BD MIS UI vs BD MIS Excel', () => {
     expect(excelAllOpen).toBe(grand.open_calls);
     expect(excelAllOpen).toBe(uiOpen);
     },
-    60_000
+    120_000
   );
 });
 

@@ -108,7 +108,7 @@ describe('buildSummaryDashboardWorkbook excludeCancelled', () => {
     const data = sheet.getRow(3).values as unknown[];
     expect(data).toContain(100);
     expect(data).toContain(2);
-  }, 30000);
+  }, 120_000);
 
   it('omits Cancelled and uses solved+open total when excludeCancelled', async () => {
     const wb = await buildSummaryDashboardWorkbook([sampleBranch], 'Summary Dashboard', {

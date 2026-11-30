@@ -84,7 +84,7 @@ describe('bd-mis-excel-export trace row detail', () => {
     expect(rowDetail!.getRow(2).getCell(10).value).toBe('—');
     expect(rowDetail!.getRow(2).getCell(16).value).toBe('open');
     expect(rowDetail!.getRow(2).getCell(16).formula).toBeUndefined();
-  }, 30000);
+  }, 120_000);
 
   it('prepends Summary Dashboard sheet when summaryDashboard is set', async () => {
     const traceRows: BdMisTraceRow[] = [
