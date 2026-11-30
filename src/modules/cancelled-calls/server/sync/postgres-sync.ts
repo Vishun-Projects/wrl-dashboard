@@ -26,10 +26,11 @@ export function pickCancelledRegisterSource(
   return 'mirror';
 }
 
-const CANCELLED_WHERE = `
+// Parens required — bare OR made since/editedon filters apply only to status_bucket branch.
+const CANCELLED_WHERE = `(
   COALESCE(t.ncancelreason, 0) NOT IN (0, 2)
   OR t.status_bucket = 'cancelled'
-`;
+)`;
 
 function cancelAtSql(alias: string): string {
   return `COALESCE(${alias}.cancelled_at, ${alias}.edited_at, ${alias}.source_editedon, ${alias}.logged_at)`;
@@ -78,14 +79,20 @@ async function readSourceInfo(client: pg.PoolClient): Promise<CancelledRegisterS
   };
 }
 
+/** Delta on mirror/hot edit time — not cancel/logged_at (that rewrote ~189k rows every loop). */
+function editedonSql(alias: string): string {
+  return `GREATEST(
+    COALESCE(${alias}.edited_at, '-infinity'::timestamptz),
+    COALESCE(${alias}.source_editedon, '-infinity'::timestamptz)
+  )`;
+}
+
 async function upsertFromTable(
   client: pg.PoolClient,
   table: 'calls_crm_mirror' | 'calls_latest_hot',
   since: Date | null
-): Promise<number> {
-  const sinceClause = since
-    ? `AND ${cancelAtSql('t')} >= $1::timestamptz`
-    : '';
+): Promise<{ upserted: number; maxEditedon: Date | null }> {
+  const sinceClause = since ? `AND ${editedonSql('t')} >= $1::timestamptz` : '';
   const params = since ? [since] : [];
   const result = await client.query(
     `
@@ -145,14 +152,27 @@ async function upsertFromTable(
     `,
     params
   );
-  return result.rowCount ?? 0;
+  const maxRes = await client.query<{ max_editedon: Date | null }>(
+    `
+    SELECT max(${editedonSql('t')}) AS max_editedon
+    FROM ${table} t
+    WHERE ${CANCELLED_WHERE}
+      ${sinceClause}
+    `,
+    params
+  );
+  return {
+    upserted: result.rowCount ?? 0,
+    maxEditedon: maxRes.rows[0]?.max_editedon ?? null,
+  };
 }
 
 async function pruneReopenedFromMirror(
   client: pg.PoolClient,
   since: Date | null
 ): Promise<number> {
-  const sinceClause = since ? `AND c.cancelled_at >= $1::timestamptz` : '';
+  // Only check recently-edited mirror rows for reopen — not the whole cancelled table.
+  const sinceClause = since ? `AND ${editedonSql('m')} >= $1::timestamptz` : '';
   const params = since ? [since] : [];
   const result = await client.query(
     `
@@ -168,19 +188,29 @@ async function pruneReopenedFromMirror(
   return result.rowCount ?? 0;
 }
 
+export type CancelledRegisterPostgresSyncResultWithWatermark =
+  CancelledRegisterPostgresSyncResult & {
+    maxEditedon: Date | null;
+  };
+
 export async function syncCancelledRegisterFromPostgres(
   client: pg.PoolClient,
   since: Date | null
-): Promise<CancelledRegisterPostgresSyncResult> {
+): Promise<CancelledRegisterPostgresSyncResultWithWatermark> {
   const sourceInfo = await readSourceInfo(client);
   const source = pickCancelledRegisterSource(sourceInfo);
 
-  const upserted = await upsertFromTable(
+  const written = await upsertFromTable(
     client,
     source === 'mirror' ? 'calls_crm_mirror' : 'calls_latest_hot',
     since
   );
   const deleted =
     source === 'mirror' ? await pruneReopenedFromMirror(client, since) : 0;
-  return { source, upserted, deleted };
+  return {
+    source,
+    upserted: written.upserted,
+    deleted,
+    maxEditedon: written.maxEditedon,
+  };
 }

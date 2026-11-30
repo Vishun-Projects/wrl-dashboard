@@ -58,6 +58,9 @@ const DAEMON_MAX_CONSECUTIVE_FAILURES = Number(process.env.SYNC_DAEMON_MAX_FAILU
 const DEFECTIVE_SERIALS_SYNC_INTERVAL_MS =
   Number(process.env.DEFECTIVE_SERIALS_SYNC_INTERVAL_MS ?? 3_600_000) || 3_600_000;
 let lastDefectiveSerialsSyncAt = 0;
+const COMPRESSOR_BARCODES_SYNC_INTERVAL_MS =
+  Number(process.env.COMPRESSOR_BARCODES_SYNC_INTERVAL_MS ?? 3_600_000) || 3_600_000;
+let lastCompressorBarcodesSyncAt = 0;
 
 const SYNC_SCHEDULE_ACTOR = {
   userId: null,
@@ -233,7 +236,8 @@ async function runDaemon(): Promise<void> {
           console.error('[athena-sync] Daemon incremental failed:', formatSyncWorkerError(athenaErr));
         }
       }
-      if (process.env.SYNC_CANCELLED_REGISTER_ENABLED !== 'false') {
+      // Cancelled register: 08:00 IST cron (morning-cancelled-compressor-sync.sh), not daemon.
+      if (process.env.SYNC_CANCELLED_REGISTER_ENABLED === 'true') {
         try {
           const cancelled = await runCancelledCallRegisterSync();
           console.log('[cancelled-register] Daemon sync complete:', cancelled);
@@ -254,14 +258,21 @@ async function runDaemon(): Promise<void> {
           console.error('[calls-mirror] Daemon incremental failed:', formatSyncWorkerError(mirrorErr));
         }
       }
-      if (process.env.SYNC_COMPRESSOR_BARCODES_ENABLED !== 'false') {
-        try {
-          const cb = await syncCompressorBarcodesToPostgres();
-          if (cb.count > 0) {
+      // Compressor barcodes: 08:00 IST cron (morning-cancelled-compressor-sync.sh), not daemon.
+      if (process.env.SYNC_COMPRESSOR_BARCODES_ENABLED === 'true') {
+        const due =
+          Date.now() - lastCompressorBarcodesSyncAt >= COMPRESSOR_BARCODES_SYNC_INTERVAL_MS;
+        if (due) {
+          try {
+            const cb = await syncCompressorBarcodesToPostgres();
+            lastCompressorBarcodesSyncAt = Date.now();
             console.log(`[compressor-barcodes] Daemon sync complete (${cb.mode}):`, cb.count);
+          } catch (cbErr) {
+            console.error(
+              '[compressor-barcodes] Daemon incremental failed:',
+              formatSyncWorkerError(cbErr)
+            );
           }
-        } catch (cbErr) {
-          console.error('[compressor-barcodes] Daemon incremental failed:', formatSyncWorkerError(cbErr));
         }
       }
       if (process.env.SYNC_DEFECTIVE_SERIALS_ENABLED !== 'false') {
@@ -623,7 +634,9 @@ Environment:
   DATABASE_URL           VPS Postgres (api.wrl-fsm.cloud; CLI uses direct :5432)
   SYNC_WORKER_ENABLED    Must be "true" for incremental/nightly/daemon
   SYNC_CALLS_DAEMON_ENABLED  If "true", daemon runs calls incremental every SYNC_INTERVAL_MS (default off — midnight only)
-  SYNC_CANCELLED_REGISTER_ENABLED  Mirror/hot → calls_cancelled in daemon (default on; no CRM report SQL)
+  SYNC_CANCELLED_REGISTER_ENABLED  Mirror/hot → calls_cancelled in daemon (default off — 08:00 IST cron)
+  SYNC_COMPRESSOR_BARCODES_ENABLED  CRM → compressor_barcodes in daemon (default off — 08:00 IST cron)
+  COMPRESSOR_BARCODES_SYNC_INTERVAL_MS  Daemon min gap if compressor re-enabled (default 3600000)
   SYNC_DEFECTIVE_SERIALS_ENABLED  CRM defective serials → defective_serials in daemon (default on; hourly)
   DEFECTIVE_SERIALS_SYNC_INTERVAL_MS  Daemon min gap between defective-serials syncs (default 3600000)
   SYNC_ARCP_ENABLED      Run ARCP incremental in daemon / API sync

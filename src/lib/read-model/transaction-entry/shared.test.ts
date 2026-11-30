@@ -8,6 +8,43 @@ import {
   TRANSACTION_ENTRY_PROCESSED_SQL,
 } from './shared';
 
+import { transactionEntryIncrementalFrom } from './shared';
+
+describe('transactionEntryIncrementalFrom', () => {
+  it('uses last_addedon minus overlap days', () => {
+    expect(
+      transactionEntryIncrementalFrom({
+        lastAddedon: new Date('2026-11-30T12:00:00Z'),
+        endDate: '2026-11-30',
+        startDate: '2024-01-01',
+        overlapDays: 1,
+      })
+    ).toBe('2026-11-29');
+  });
+
+  it('falls back to recent days when no watermark', () => {
+    expect(
+      transactionEntryIncrementalFrom({
+        lastAddedon: null,
+        endDate: '2026-11-30',
+        startDate: '2024-01-01',
+        fallbackRecentDays: 14,
+      })
+    ).toBe('2026-11-16');
+  });
+
+  it('clamps to startDate', () => {
+    expect(
+      transactionEntryIncrementalFrom({
+        lastAddedon: new Date('2024-01-02T00:00:00Z'),
+        endDate: '2026-11-30',
+        startDate: '2024-01-01',
+        overlapDays: 5,
+      })
+    ).toBe('2024-01-01');
+  });
+});
+
 describe('transaction-entry shared helpers', () => {
   it('parses CRM dd/mm/yyyy dates (daddedon / WarrantyStartDate)', () => {
     const d = parseCrmDaddedon('11/06/2026 01:22:09');

@@ -21,6 +21,12 @@ function defaultStart(): string {
   );
 }
 
+/** Hours to re-scan before last editedon watermark (late mirror rows). */
+function overlapHours(): number {
+  const n = Number(process.env.CANCELLED_REGISTER_OVERLAP_HOURS ?? 6);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 6;
+}
+
 async function readWatermark(): Promise<Date | null> {
   return withClient(async (client) => {
     const res = await client.query<{ last_editedon: Date | null }>(
@@ -53,7 +59,7 @@ function resolveSince(opts?: { dateFrom?: string; full?: boolean }): Date | null
   return null;
 }
 
-/** Postgres → calls_cancelled for /report/cancelled-calls (no CRM rpt_cancelcallregister pull). */
+/** Postgres → calls_cancelled for /report/cancelled-calls (editedon delta, not full rewrite). */
 export async function runCancelledCallRegisterSync(opts?: {
   dateFrom?: string;
   dateTo?: string;
@@ -70,7 +76,7 @@ export async function runCancelledCallRegisterSync(opts?: {
       since = opts?.full ? null : new Date(`${dateFrom}T00:00:00`);
     } else {
       const overlap = new Date(watermark);
-      overlap.setDate(overlap.getDate() - 2);
+      overlap.setHours(overlap.getHours() - overlapHours());
       dateFrom = formatLocalDate(overlap);
       since = overlap;
     }
@@ -79,18 +85,15 @@ export async function runCancelledCallRegisterSync(opts?: {
   }
 
   const result = await withClient(async (client: pg.PoolClient) => {
-    const written = await syncCancelledRegisterFromPostgres(client, since);
-    const maxRes = await client.query<{ max_cancelled_at: Date | null }>(
-      `SELECT max(cancelled_at) AS max_cancelled_at FROM calls_cancelled`
-    );
-    return { ...written, maxCancelledAt: maxRes.rows[0]?.max_cancelled_at ?? null };
+    return syncCancelledRegisterFromPostgres(client, since);
   });
 
   console.log(
-    `[cancelled-register] ${result.source} → calls_cancelled: upserted ${result.upserted}, deleted ${result.deleted} (since ${since?.toISOString() ?? 'all'})`
+    `[cancelled-register] ${result.source} → calls_cancelled: upserted ${result.upserted}, deleted ${result.deleted} (editedon since ${since?.toISOString() ?? 'all'})`
   );
 
-  const watermark = result.maxCancelledAt ?? since ?? new Date(`${dateTo}T23:59:59`);
+  const watermark =
+    result.maxEditedon ?? since ?? new Date(`${dateTo}T23:59:59`);
   await markOk(watermark, result.upserted);
 
   return {

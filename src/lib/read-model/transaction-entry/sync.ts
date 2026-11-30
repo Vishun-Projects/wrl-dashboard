@@ -1,6 +1,12 @@
 import type pg from 'pg';
 import { withTransaction, withClient } from '@/lib/read-model/db';
-import { TRANSACTION_ENTRY_ENTITY, monthChunks, weekChunks, yearChunks } from './shared';
+import {
+  TRANSACTION_ENTRY_ENTITY,
+  monthChunks,
+  weekChunks,
+  yearChunks,
+  transactionEntryIncrementalFrom,
+} from './shared';
 import {
   fetchTransactionEntryClients,
   fetchTransactionEntryPeriod,
@@ -40,15 +46,20 @@ function overlapMonths(): number {
 async function readWatermark(client: pg.PoolClient): Promise<{
   status: string;
   lastAddedon: Date | null;
+  lastRunAt: Date | null;
 }> {
-  const res = await client.query<{ status: string; last_addedon: Date | null }>(
-    `SELECT status, last_addedon FROM sync_state WHERE entity = $1`,
-    [TRANSACTION_ENTRY_ENTITY]
-  );
+  const res = await client.query<{
+    status: string;
+    last_addedon: Date | null;
+    last_run_at: Date | null;
+  }>(`SELECT status, last_addedon, last_run_at FROM sync_state WHERE entity = $1`, [
+    TRANSACTION_ENTRY_ENTITY,
+  ]);
   const row = res.rows[0];
   return {
     status: row?.status ?? 'pending_backfill',
     lastAddedon: row?.last_addedon ?? null,
+    lastRunAt: row?.last_run_at ?? null,
   };
 }
 
@@ -162,16 +173,6 @@ async function syncClientsPeriod(
     `[transaction-entry] ${label} ${from} → ${end} upserted ${upserted}, removed ${deleted} stale (${clients.length} clients)`
   );
   return upserted;
-}
-
-/** Recent window for all CRM clients (bulk period fetch with OOM split). */
-async function syncAllClientsRecent(end: string, clients: string[]): Promise<number> {
-  const from = subtractDays(end, recentDays());
-  const result = await applyBulkPeriod(from, end, clients);
-  console.log(
-    `[transaction-entry] Recent sync ${from} → ${end} upserted ${result.upserted}, removed ${result.deleted} stale (${clients.length} clients)`
-  );
-  return result.upserted;
 }
 
 /**
@@ -314,7 +315,10 @@ export async function runTransactionEntryBackfill(): Promise<{ rowsUpserted: num
   }
 }
 
-/** Incremental: re-sync last OVERLAP_MONTHS (or full history when `full`). */
+/**
+ * Incremental: CRM rows with daddedon >= last_addedon watermark (1-day overlap).
+ * Full scrub still available via TRANSACTION_ENTRY_FULL=true / opts.full.
+ */
 export async function runTransactionEntryIncremental(opts?: {
   /** From TRANSACTION_ENTRY_START_DATE → today, week chunks + replace (purge unprocessed orphans). */
   full?: boolean;
@@ -330,7 +334,6 @@ export async function runTransactionEntryIncremental(opts?: {
   const full =
     opts?.full === true || process.env.TRANSACTION_ENTRY_FULL === 'true';
   const end = todayUtc();
-  let from = full ? startDate() : subtractMonths(end, overlapMonths());
 
   const state = await withClient(async (client) => readWatermark(client));
   if (state.status === 'pending_backfill') {
@@ -341,10 +344,20 @@ export async function runTransactionEntryIncremental(opts?: {
     };
   }
 
-  if (from < startDate()) from = startDate();
+  const from = full
+    ? startDate()
+    : transactionEntryIncrementalFrom({
+        lastAddedon: state.lastAddedon,
+        endDate: end,
+        startDate: startDate(),
+        overlapDays: Number(process.env.TRANSACTION_ENTRY_OVERLAP_DAYS ?? 1) || 1,
+        fallbackRecentDays: recentDays(),
+      });
 
   console.log(
-    `[transaction-entry] ${full ? 'Full scrub' : 'Incremental'} ${from} → ${end}`
+    `[transaction-entry] ${full ? 'Full scrub' : 'Incremental (daddedon)'} ${from} → ${end}${
+      !full && state.lastAddedon ? ` · watermark ${state.lastAddedon.toISOString()}` : ''
+    }`
   );
 
   try {
@@ -388,22 +401,26 @@ export async function runTransactionEntryIncremental(opts?: {
         });
       }
     } else {
-      upserted = await syncAllClientsRecent(end, clients);
-
-      for (const chunk of monthChunks(from, end)) {
-        const result = await applyBulkPeriod(chunk.from, chunk.to, clients);
-        upserted += result.upserted;
-        removed += result.deleted;
-      }
+      // Upsert-only from watermark — do not month-replace (that was rewriting ~200k rows/loop).
+      const fetch = await fetchTransactionEntryPeriod(from, end, clients);
+      upserted = await withTransaction(async (c) =>
+        upsertTransactionEntryRows(c, fetch.rows)
+      );
+      console.log(
+        `[transaction-entry] daddedon delta ${from} → ${end} upserted ${upserted} (incomplete=${fetch.incomplete})`
+      );
     }
 
-    try {
-      upserted += await healCallRegisterMismatches(end);
-    } catch (healErr) {
-      console.warn(
-        '[transaction-entry] heal failed (incremental succeeded):',
-        healErr instanceof Error ? healErr.message : healErr
-      );
+    // Heal = full CRM verify of recent window — daemon incremental must not run it.
+    if (full || process.env.TRANSACTION_ENTRY_HEAL_NOW === 'true') {
+      try {
+        upserted += await healCallRegisterMismatches(end);
+      } catch (healErr) {
+        console.warn(
+          '[transaction-entry] heal failed (incremental succeeded):',
+          healErr instanceof Error ? healErr.message : healErr
+        );
+      }
     }
 
     await withClient(async (client) => {

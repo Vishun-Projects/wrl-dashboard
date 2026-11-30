@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireRbac } from '@/lib/auth/resolve-bearer-security';
-import { withAppClient } from '@/lib/read-model/db';
+import { parallelAppClients, withAppClient } from '@/lib/read-model/db';
 import { toUserFacingError } from '@/lib/utils/user-facing-errors';
 import {
   compressorBranchScopeClause,
@@ -94,110 +94,85 @@ export async function GET(req: NextRequest) {
         statsBranchSql = ` AND branch_name = $${statsParams.length}`;
       }
 
-      // Query scoped stats, top repeat branches, and distinct branches in parallel
       // NOTE: Cancelled calls must NEVER be counted as repairs or towards repeat machines.
-      // Date window (if any) is applied to the call rows so KPI counts match the selected period.
-      const [statsRes, topBranchesRes, allBranchesRes] = await Promise.all([
-        client.query<{
-          total_machines: number;
-          broken_machines: number;
-          repeat_machines: number;
-          three_plus_machines: number;
-          premature_machines: number;
-        }>(
-          `
-          SELECT 
-            (
-              SELECT COUNT(*)::int FROM (
-                SELECT serial_number 
-                FROM ${REPEAT_BARCODES_FROM_SQL} 
-                WHERE call_status IS DISTINCT FROM 'Cancelled'
-                ${kindSql}
-                ${scopeSql}
-                ${statsDateSql}
-                ${statsBranchSql}
-                GROUP BY serial_number 
-                HAVING ${REPEAT_VISIT_COUNT_SQL} >= 2
-              ) s2
-            ) as repeat_machines,
-            (
-              SELECT COUNT(*)::int FROM (
-                SELECT serial_number 
-                FROM ${REPEAT_BARCODES_FROM_SQL} 
-                WHERE call_status IS DISTINCT FROM 'Cancelled'
-                ${kindSql}
-                ${scopeSql}
-                ${statsDateSql}
-                ${statsBranchSql}
-                GROUP BY serial_number 
-                HAVING ${REPEAT_VISIT_COUNT_SQL} >= 3
-              ) s3
-            ) as three_plus_machines,
-            (
-              SELECT COUNT(*)::int FROM (
-                SELECT serial_number 
-                FROM ${REPEAT_BARCODES_FROM_SQL} 
-                WHERE call_status IS DISTINCT FROM 'Cancelled'
-                ${kindSql}
-                ${scopeSql}
-                ${statsDateSql}
-                ${statsBranchSql}
-                GROUP BY serial_number 
-                HAVING ${REPEAT_VISIT_COUNT_SQL} >= 2
-                  AND BOOL_OR(days_gap IS NOT NULL AND days_gap <= 90)
-              ) s90
-            ) as premature_machines,
-            COUNT(DISTINCT serial_number) FILTER (WHERE is_continuity_broken = true AND call_status IS DISTINCT FROM 'Cancelled')::int as broken_machines,
-            COUNT(DISTINCT serial_number) FILTER (WHERE call_status IS DISTINCT FROM 'Cancelled')::int as total_machines
-          FROM ${REPEAT_BARCODES_FROM_SQL}
-          WHERE call_status IS DISTINCT FROM 'Cancelled'
-          ${kindSql}
-          ${scopeSql}
-          ${statsDateSql}
-          ${statsBranchSql}
-        `,
-          statsParams
-        ),
-        client.query<{ branch_name: string; repeat_count: number }>(
-          `
-          SELECT 
-            branch_name, 
-            COUNT(DISTINCT serial_number)::int as repeat_count
-          FROM ${REPEAT_BARCODES_FROM_SQL}
-          WHERE branch_name IS NOT NULL AND branch_name <> ''
-            AND call_status IS DISTINCT FROM 'Cancelled'
-            ${kindSql}
-            ${scopeSql}
-            ${statsDateSql}
-            AND serial_number IN (
-              SELECT serial_number 
-              FROM ${REPEAT_BARCODES_FROM_SQL} 
+      // One pass per machine for KPIs (avoids 3× correlated re-scans). Separate pool clients
+      // so pg never sees concurrent query() on one connection (Vercel / pg@9 deprecation).
+      const [statsRes, topBranchesRes, allBranchesRes] = await parallelAppClients([
+        (c) =>
+          c.query<{
+            total_machines: number;
+            broken_machines: number;
+            repeat_machines: number;
+            three_plus_machines: number;
+            premature_machines: number;
+          }>(
+            `
+            WITH machine AS (
+              SELECT
+                serial_number,
+                ${REPEAT_VISIT_COUNT_SQL} AS visits,
+                BOOL_OR(days_gap IS NOT NULL AND days_gap <= 90) AS premature,
+                BOOL_OR(is_continuity_broken) AS broken
+              FROM ${REPEAT_BARCODES_FROM_SQL}
               WHERE call_status IS DISTINCT FROM 'Cancelled'
               ${kindSql}
               ${scopeSql}
               ${statsDateSql}
-              GROUP BY serial_number 
-              HAVING ${REPEAT_VISIT_COUNT_SQL} >= 2
+              ${statsBranchSql}
+              GROUP BY serial_number
             )
-          GROUP BY branch_name
-          ORDER BY repeat_count DESC
-          LIMIT 8;
-        `,
-          statsParams
-        ),
-        client.query<{ branch_name: string }>(
-          `
-          SELECT DISTINCT branch_name
-          FROM ${REPEAT_BARCODES_FROM_SQL}
-          WHERE branch_name IS NOT NULL AND branch_name <> ''
-            AND call_status IS DISTINCT FROM 'Cancelled'
-            ${kindSql}
-            ${scopeSql}
-            ${statsDateSql}
-          ORDER BY branch_name ASC;
-        `,
-          statsParams
-        ),
+            SELECT
+              COUNT(*)::int AS total_machines,
+              COUNT(*) FILTER (WHERE broken)::int AS broken_machines,
+              COUNT(*) FILTER (WHERE visits >= 2)::int AS repeat_machines,
+              COUNT(*) FILTER (WHERE visits >= 3)::int AS three_plus_machines,
+              COUNT(*) FILTER (WHERE visits >= 2 AND premature)::int AS premature_machines
+            FROM machine
+          `,
+            statsParams
+          ),
+        (c) =>
+          c.query<{ branch_name: string; repeat_count: number }>(
+            `
+            SELECT
+              branch_name,
+              COUNT(DISTINCT serial_number)::int as repeat_count
+            FROM ${REPEAT_BARCODES_FROM_SQL}
+            WHERE branch_name IS NOT NULL AND branch_name <> ''
+              AND call_status IS DISTINCT FROM 'Cancelled'
+              ${kindSql}
+              ${scopeSql}
+              ${statsDateSql}
+              AND serial_number IN (
+                SELECT serial_number
+                FROM ${REPEAT_BARCODES_FROM_SQL}
+                WHERE call_status IS DISTINCT FROM 'Cancelled'
+                ${kindSql}
+                ${scopeSql}
+                ${statsDateSql}
+                GROUP BY serial_number
+                HAVING ${REPEAT_VISIT_COUNT_SQL} >= 2
+              )
+            GROUP BY branch_name
+            ORDER BY repeat_count DESC
+            LIMIT 8;
+          `,
+            statsParams
+          ),
+        (c) =>
+          c.query<{ branch_name: string }>(
+            `
+            SELECT DISTINCT branch_name
+            FROM ${REPEAT_BARCODES_FROM_SQL}
+            WHERE branch_name IS NOT NULL AND branch_name <> ''
+              AND call_status IS DISTINCT FROM 'Cancelled'
+              ${kindSql}
+              ${scopeSql}
+              ${statsDateSql}
+            ORDER BY branch_name ASC;
+          `,
+            statsParams
+          ),
       ]);
 
       const stats = {
@@ -547,9 +522,9 @@ export async function GET(req: NextRequest) {
         LIMIT $${queryParams.length + 1} OFFSET $${queryParams.length + 2}
       `;
 
-      const [countRes, dataRes] = await Promise.all([
-        client.query<{ total: number }>(countQuery, queryParams),
-        client.query(dataQuery, [...queryParams, limit, offset]),
+      const [countRes, dataRes] = await parallelAppClients([
+        (c) => c.query<{ total: number }>(countQuery, queryParams),
+        (c) => c.query(dataQuery, [...queryParams, limit, offset]),
       ]);
 
       const total = countRes.rows[0]?.total ?? 0;

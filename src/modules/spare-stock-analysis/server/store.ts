@@ -1,4 +1,8 @@
-import { withAppClient, appDatabaseBulkStatementTimeoutMs } from '@/lib/read-model/db';
+import {
+  parallelAppClients,
+  withAppClient,
+  appDatabaseBulkStatementTimeoutMs,
+} from '@/lib/read-model/db';
 import { assignResolvedCalls, extractCallNumbers } from '@/modules/spare-stock-analysis/server/call-no';
 import { DEFECTIVE_COMPRESSOR_MATERIAL } from '@/modules/spare-stock-analysis/server/txn-type';
 import { cellText } from '@/modules/spare-stock-analysis/parse-mb51';
@@ -511,17 +515,20 @@ export async function previewSpareStockStaging(uploadId: string): Promise<SpareS
     const session = sessions[0];
     if (!session) throw new Error('Upload session expired. Parse the file again.');
 
-    const [extraRes, inFileRes, inDbCountRes, inDbSampleRes, distinctRes] = await Promise.all([
-      client.query<{ extra: string }>(
-        `
+    // Session already loaded on this client; fan-out uses separate clients (pg one-query-per-client).
+    const [extraRes, inFileRes, inDbCountRes, inDbSampleRes, distinctRes] = await parallelAppClients([
+      (c) =>
+        c.query<{ extra: string }>(
+          `
         SELECT (COUNT(*) - COUNT(DISTINCT row_key))::text AS extra
         FROM spare_stock_import_staging
         WHERE upload_id = $1
         `,
-        [uploadId]
-      ),
-      client.query<{ copies: string; payload: Record<string, unknown> }>(
-        `
+          [uploadId]
+        ),
+      (c) =>
+        c.query<{ copies: string; payload: Record<string, unknown> }>(
+          `
         SELECT COUNT(*)::text AS copies, (array_agg(payload ORDER BY seq))[1] AS payload
         FROM spare_stock_import_staging
         WHERE upload_id = $1
@@ -530,19 +537,21 @@ export async function previewSpareStockStaging(uploadId: string): Promise<SpareS
         ORDER BY COUNT(*) DESC
         LIMIT 40
         `,
-        [uploadId]
-      ),
-      client.query<{ n: string }>(
-        `
+          [uploadId]
+        ),
+      (c) =>
+        c.query<{ n: string }>(
+          `
         SELECT COUNT(DISTINCT s.row_key)::text AS n
         FROM spare_stock_import_staging s
         JOIN spare_stock_movements m ON m.row_key = s.row_key
         WHERE s.upload_id = $1
         `,
-        [uploadId]
-      ),
-      client.query<{ copies: string; payload: Record<string, unknown> }>(
-        `
+          [uploadId]
+        ),
+      (c) =>
+        c.query<{ copies: string; payload: Record<string, unknown> }>(
+          `
         SELECT 1::text AS copies, s.payload
         FROM spare_stock_import_staging s
         JOIN spare_stock_movements m ON m.row_key = s.row_key
@@ -550,16 +559,17 @@ export async function previewSpareStockStaging(uploadId: string): Promise<SpareS
         ORDER BY s.seq
         LIMIT 40
         `,
-        [uploadId]
-      ),
-      client.query<{ n: string }>(
-        `
+          [uploadId]
+        ),
+      (c) =>
+        c.query<{ n: string }>(
+          `
         SELECT COUNT(DISTINCT row_key)::text AS n
         FROM spare_stock_import_staging
         WHERE upload_id = $1
         `,
-        [uploadId]
-      ),
+          [uploadId]
+        ),
     ]);
 
     const extraCount = Number(extraRes.rows[0]?.extra) || 0;
@@ -766,12 +776,12 @@ function mapLastImport(r: {
 export async function fetchSpareStockOptions(
   allowedPlants: string[] | null
 ): Promise<SpareStockOptionsResponse> {
-  return withAppClient(async (client) => {
-    const restrict = allowedPlants != null;
-    const plantClause = restrict ? 'WHERE plant = ANY($1::text[])' : '';
-    const params = restrict ? [allowedPlants] : [];
+  const restrict = allowedPlants != null;
+  const plantClause = restrict ? 'WHERE plant = ANY($1::text[])' : '';
+  const params = restrict ? [allowedPlants] : [];
 
-    const [plants, suppliers, materials, uoms] = await Promise.all([
+  const [plants, suppliers, materials, uoms] = await parallelAppClients([
+    (client) =>
       client.query<{ plant: string }>(
         `
         SELECT DISTINCT plant
@@ -781,6 +791,7 @@ export async function fetchSpareStockOptions(
         `,
         params
       ),
+    (client) =>
       client.query<{ supplier: string }>(
         `
         SELECT DISTINCT supplier
@@ -791,6 +802,7 @@ export async function fetchSpareStockOptions(
         `,
         params
       ),
+    (client) =>
       client.query<{ material: string; material_description: string | null }>(
         `
         SELECT material, MIN(material_description) AS material_description
@@ -802,6 +814,7 @@ export async function fetchSpareStockOptions(
         `,
         params
       ),
+    (client) =>
       client.query<{ uom: string }>(
         `
         SELECT DISTINCT uom
@@ -812,25 +825,24 @@ export async function fetchSpareStockOptions(
         `,
         params
       ),
-    ]);
+  ]);
 
-    const plantCodes = plants.rows.map((r) => r.plant);
-    const supplierCodes = suppliers.rows.map((r) => r.supplier);
-    const [plantLabels, supplierLabels] = await Promise.all([
-      spareStockPlantLabels(plantCodes),
-      spareStockSupplierLabels(supplierCodes),
-    ]);
+  const plantCodes = plants.rows.map((r) => r.plant);
+  const supplierCodes = suppliers.rows.map((r) => r.supplier);
+  const [plantLabels, supplierLabels] = await Promise.all([
+    spareStockPlantLabels(plantCodes),
+    spareStockSupplierLabels(supplierCodes),
+  ]);
 
-    return {
-      plants: plantCodes.map((p) => ({ value: p, label: plantLabels.get(p) ?? p })),
-      suppliers: supplierCodes.map((s) => ({ value: s, label: supplierLabels.get(s) ?? s })),
-      materials: materials.rows.map((r) => ({
-        value: r.material,
-        label: r.material_description ? `${r.material} — ${r.material_description}` : r.material,
-      })),
-      uoms: uoms.rows.map((r) => r.uom),
-    };
-  });
+  return {
+    plants: plantCodes.map((p) => ({ value: p, label: plantLabels.get(p) ?? p })),
+    suppliers: supplierCodes.map((s) => ({ value: s, label: supplierLabels.get(s) ?? s })),
+    materials: materials.rows.map((r) => ({
+      value: r.material,
+      label: r.material_description ? `${r.material} — ${r.material_description}` : r.material,
+    })),
+    uoms: uoms.rows.map((r) => r.uom),
+  };
 }
 
 export async function fetchSpareStockSummary(
@@ -839,12 +851,14 @@ export async function fetchSpareStockSummary(
   const scope = buildScopeWhere(filters, 3);
   const kpi = bindKpiSql(KPI_SELECT, 1);
 
-  return withAppClient(async (client) => {
+  await withAppClient(async (client) => {
     await ensureMvtMap(client);
     await ensureResolvedCallNos(client);
-    const kpiValues = [filters.startDate, filters.endDate, ...scope.values];
+  });
+  const kpiValues = [filters.startDate, filters.endDate, ...scope.values];
 
-    const [kpiRes, topRes, plantMatRes, branchRes, franchiseeRes, lastRes] = await Promise.all([
+  const [kpiRes, topRes, plantMatRes, branchRes, franchiseeRes, lastRes] = await parallelAppClients([
+    (client) =>
       client.query<{ opening: string; received: string; issued: string; consumption: string }>(
         `
         SELECT ${kpi.sql}
@@ -854,6 +868,7 @@ export async function fetchSpareStockSummary(
         `,
         kpiValues
       ),
+    (client) =>
       client.query<{ material: string; material_description: string | null; qty: string }>(
         `
         SELECT material, MIN(material_description) AS material_description, SUM(ABS(qty)) AS qty
@@ -868,6 +883,7 @@ export async function fetchSpareStockSummary(
         `,
         kpiValues
       ),
+    (client) =>
       client.query<{
         plant: string;
         material: string;
@@ -891,6 +907,7 @@ export async function fetchSpareStockSummary(
         `,
         kpiValues
       ),
+    (client) =>
       client.query<{
         plant: string;
         opening: string;
@@ -908,6 +925,7 @@ export async function fetchSpareStockSummary(
         `,
         kpiValues
       ),
+    (client) =>
       client.query<{
         supplier: string;
         opening: string;
@@ -925,6 +943,7 @@ export async function fetchSpareStockSummary(
         `,
         kpiValues
       ),
+    (client) =>
       client.query<{
         file_name: string;
         parsed: number;
@@ -940,61 +959,60 @@ export async function fetchSpareStockSummary(
         LIMIT 1
         `
       ),
-    ]);
+  ]);
 
-    const mapBreakdown = (
-      key: string,
-      label: string,
-      row: { opening?: unknown; received?: unknown; issued?: unknown; consumption?: unknown }
-    ): SpareStockBreakdownRow => ({
-      key,
-      label,
-      ...toKpis(row),
-    });
-
-    const plantCodes = [
-      ...new Set([
-        ...branchRes.rows.map((r) => r.plant),
-        ...plantMatRes.rows.map((r) => r.plant),
-      ]),
-    ];
-    const supplierCodes = franchiseeRes.rows
-      .map((r) => r.supplier)
-      .filter((s) => s && s !== '(blank)');
-    const [plantLabels, supplierLabels] = await Promise.all([
-      spareStockPlantLabels(plantCodes),
-      spareStockSupplierLabels(supplierCodes),
-    ]);
-
-    return {
-      kpis: toKpis(kpiRes.rows[0] ?? {}),
-      topConsumption: topRes.rows.map(
-        (r): SpareStockPartRow => ({
-          material: r.material,
-          materialDescription: r.material_description ?? '',
-          qty: num(r.qty),
-        })
-      ),
-      byPlantMaterial: plantMatRes.rows.map((r): SpareStockPlantMaterialRow => {
-        const kpis = toKpis(r);
-        const plantLabel = plantLabels.get(r.plant) ?? r.plant;
-        return {
-          key: `${r.plant}|${r.material}`,
-          plant: r.plant,
-          plantLabel,
-          material: r.material,
-          materialDescription: r.material_description ?? '',
-          uom: r.uom ?? '',
-          ...kpis,
-        };
-      }),
-      byBranch: branchRes.rows.map((r) => mapBreakdown(r.plant, plantLabels.get(r.plant) ?? r.plant, r)),
-      byFranchisee: franchiseeRes.rows.map((r) =>
-        mapBreakdown(r.supplier, supplierLabels.get(r.supplier) ?? r.supplier, r)
-      ),
-      lastImport: mapLastImport(lastRes.rows[0]),
-    };
+  const mapBreakdown = (
+    key: string,
+    label: string,
+    row: { opening?: unknown; received?: unknown; issued?: unknown; consumption?: unknown }
+  ): SpareStockBreakdownRow => ({
+    key,
+    label,
+    ...toKpis(row),
   });
+
+  const plantCodes = [
+    ...new Set([
+      ...branchRes.rows.map((r) => r.plant),
+      ...plantMatRes.rows.map((r) => r.plant),
+    ]),
+  ];
+  const supplierCodes = franchiseeRes.rows
+    .map((r) => r.supplier)
+    .filter((s) => s && s !== '(blank)');
+  const [plantLabels, supplierLabels] = await Promise.all([
+    spareStockPlantLabels(plantCodes),
+    spareStockSupplierLabels(supplierCodes),
+  ]);
+
+  return {
+    kpis: toKpis(kpiRes.rows[0] ?? {}),
+    topConsumption: topRes.rows.map(
+      (r): SpareStockPartRow => ({
+        material: r.material,
+        materialDescription: r.material_description ?? '',
+        qty: num(r.qty),
+      })
+    ),
+    byPlantMaterial: plantMatRes.rows.map((r): SpareStockPlantMaterialRow => {
+      const kpis = toKpis(r);
+      const plantLabel = plantLabels.get(r.plant) ?? r.plant;
+      return {
+        key: `${r.plant}|${r.material}`,
+        plant: r.plant,
+        plantLabel,
+        material: r.material,
+        materialDescription: r.material_description ?? '',
+        uom: r.uom ?? '',
+        ...kpis,
+      };
+    }),
+    byBranch: branchRes.rows.map((r) => mapBreakdown(r.plant, plantLabels.get(r.plant) ?? r.plant, r)),
+    byFranchisee: franchiseeRes.rows.map((r) =>
+      mapBreakdown(r.supplier, supplierLabels.get(r.supplier) ?? r.supplier, r)
+    ),
+    lastImport: mapLastImport(lastRes.rows[0]),
+  };
 }
 
 export async function fetchSpareStockUnmapped(

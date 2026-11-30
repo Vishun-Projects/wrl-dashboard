@@ -12,6 +12,7 @@ export const VPS_CRON_JOB_IDS = [
   'subcontractor_stock',
   'evening_ops_sequencer',
   'call_visits_sync',
+  'morning_cancelled_compressor_sync',
 ] as const;
 
 export type VpsCronJobId = (typeof VPS_CRON_JOB_IDS)[number];
@@ -101,6 +102,12 @@ export const VPS_CRON_CATALOG: readonly VpsCronJobDef[] = [
     label: 'Call visits sync',
     schedule: 'Every 2 hours IST (full backfill, then edited visits)',
     script: 'call-visits-sync.sh',
+  },
+  {
+    id: 'morning_cancelled_compressor_sync',
+    label: 'Morning cancelled + compressor barcodes sync',
+    schedule: '08:00 IST daily (once; not in 3‑min daemon)',
+    script: 'morning-cancelled-compressor-sync.sh',
   },
 ] as const;
 

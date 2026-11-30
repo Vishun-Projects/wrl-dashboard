@@ -76,6 +76,7 @@
     "sync-worker:cancelled-register-sync": "npx tsx src/modules/cancelled-calls/server/sync/run.ts",
     "sync-worker:compressor-barcodes": "npx tsx src/modules/compressor-barcodes/server/sync/run.ts",
     "sync-worker:compressor-barcodes:daemon": "npx tsx src/modules/compressor-barcodes/server/sync/daemon.ts",
+    "sync-worker:install-morning-cancelled-compressor-cron:vps": "bash scripts/vps-hosting/install-morning-cancelled-compressor-cron.sh",
     "sync-worker:defective-serials": "npx tsx src/modules/defective-serials/server/sync/run.ts",
     "sync-worker:call-visits": "npx tsx src/modules/call-visits/server/sync/run.ts",
     "call-visits:install-cron:vps": "bash scripts/vps-hosting/install-call-visits-cron.sh",

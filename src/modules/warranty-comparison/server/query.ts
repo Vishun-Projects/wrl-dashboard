@@ -1,7 +1,7 @@
 import 'server-only';
 
 import { formatUiDateDash } from '@/lib/dates/ui-date';
-import { withAppClient } from '@/lib/read-model/db';
+import { parallelAppClients, withAppClient } from '@/lib/read-model/db';
 import { foldAccountName } from '../account-label';
 import { resolveCoveredVtrnnos } from './exceptions';
 import { amcCoverSql } from '../exception-cover';
@@ -386,30 +386,29 @@ export async function fetchWarrantyComparisonRows(
 export async function fetchWarrantyComparisonOptions(
   filters: WarrantyComparisonFilterParams & UserScope
 ): Promise<WarrantyComparisonFilterOptions> {
-  return withAppClient(async (client) => {
-    const shared: WarrantyComparisonFilterParams & UserScope = {
-      tab: filters.tab,
-      startDate: filters.startDate,
-      endDate: filters.endDate,
-      search: filters.search,
-      isHod: filters.isHod,
-      assignedOffices: filters.assignedOffices,
-      callTypes: filters.callTypes,
-    };
+  const shared: WarrantyComparisonFilterParams & UserScope = {
+    tab: filters.tab,
+    startDate: filters.startDate,
+    endDate: filters.endDate,
+    search: filters.search,
+    isHod: filters.isHod,
+    assignedOffices: filters.assignedOffices,
+    callTypes: filters.callTypes,
+  };
 
-    const callValues: unknown[] = [];
-    const { whereSql: callWhere } = buildCallsWhereClause(
-      {
-        ...shared,
-        accounts: filters.accounts,
-        systemAccounts: filters.systemAccounts,
-        branches: filters.branches,
-        statuses: filters.statuses,
-      },
-      callValues
-    );
+  const callValues: unknown[] = [];
+  const { whereSql: callWhere } = buildCallsWhereClause(
+    {
+      ...shared,
+      accounts: filters.accounts,
+      systemAccounts: filters.systemAccounts,
+      branches: filters.branches,
+      statuses: filters.statuses,
+    },
+    callValues
+  );
 
-    const callOptsSql = `
+  const callOptsSql = `
       SELECT DISTINCT col, val FROM (
         SELECT 'branch' AS col, c.branch_name AS val
         FROM public.calls_latest_hot c
@@ -430,9 +429,9 @@ export async function fetchWarrantyComparisonOptions(
       WHERE val IS NOT NULL AND TRIM(val) <> ''
     `;
 
-    const sysValues: unknown[] = [];
-    const { whereSql: sysWhere } = buildCallsWhereClause(shared, sysValues);
-    const sysSql = `
+  const sysValues: unknown[] = [];
+  const { whereSql: sysWhere } = buildCallsWhereClause(shared, sysValues);
+  const sysSql = `
       SELECT DISTINCT w.customer_subgroup AS val
       FROM public.calls_latest_hot c
       JOIN public.warranty_master_items w
@@ -441,46 +440,45 @@ export async function fetchWarrantyComparisonOptions(
       ${sysWhere ? 'AND' : 'WHERE'} w.customer_subgroup IS NOT NULL AND TRIM(w.customer_subgroup) <> ''
     `;
 
-    const [callRows, sysRows] = await Promise.all([
-      client.query<{ col: string; val: string }>(callOptsSql, callValues),
-      client.query<{ val: string }>(sysSql, sysValues),
-    ]);
+  const [callRows, sysRows] = await parallelAppClients([
+    (client) => client.query<{ col: string; val: string }>(callOptsSql, callValues),
+    (client) => client.query<{ val: string }>(sysSql, sysValues),
+  ]);
 
-    const branchSet = new Set<string>();
-    const accountMap = new Map<string, string>();
-    const systemAccountMap = new Map<string, string>();
-    const callTypeSet = new Set<string>();
-    const statusSet = new Set<string>();
+  const branchSet = new Set<string>();
+  const accountMap = new Map<string, string>();
+  const systemAccountMap = new Map<string, string>();
+  const callTypeSet = new Set<string>();
+  const statusSet = new Set<string>();
 
-    for (const r of callRows.rows) {
-      const v = r.val.trim();
-      if (r.col === 'branch') branchSet.add(v);
-      if (r.col === 'account') foldAccountName(accountMap, v);
-      if (r.col === 'callType') callTypeSet.add(v);
-      if (r.col === 'status') statusSet.add(v);
-    }
-    for (const r of sysRows.rows) {
-      foldAccountName(systemAccountMap, r.val.trim());
-    }
+  for (const r of callRows.rows) {
+    const v = r.val.trim();
+    if (r.col === 'branch') branchSet.add(v);
+    if (r.col === 'account') foldAccountName(accountMap, v);
+    if (r.col === 'callType') callTypeSet.add(v);
+    if (r.col === 'status') statusSet.add(v);
+  }
+  for (const r of sysRows.rows) {
+    foldAccountName(systemAccountMap, r.val.trim());
+  }
 
-    for (const t of filters.callTypes ?? []) {
-      if (t.trim()) callTypeSet.add(t.trim());
-    }
+  for (const t of filters.callTypes ?? []) {
+    if (t.trim()) callTypeSet.add(t.trim());
+  }
 
-    const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
-    const toSortedOptions = (set: Set<string>) =>
-      [...set]
-        .sort((a, b) => collator.compare(a, b))
-        .map((s) => ({ value: s, label: s }));
+  const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+  const toSortedOptions = (set: Set<string>) =>
+    [...set]
+      .sort((a, b) => collator.compare(a, b))
+      .map((s) => ({ value: s, label: s }));
 
-    return {
-      branches: toSortedOptions(branchSet),
-      accounts: toSortedOptions(new Set(accountMap.values())),
-      systemAccounts: toSortedOptions(new Set(systemAccountMap.values())),
-      callTypes: toSortedOptions(callTypeSet),
-      statuses: toSortedOptions(statusSet),
-    };
-  });
+  return {
+    branches: toSortedOptions(branchSet),
+    accounts: toSortedOptions(new Set(accountMap.values())),
+    systemAccounts: toSortedOptions(new Set(systemAccountMap.values())),
+    callTypes: toSortedOptions(callTypeSet),
+    statuses: toSortedOptions(statusSet),
+  };
 }
 
 /**

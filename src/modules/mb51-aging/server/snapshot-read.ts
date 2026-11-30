@@ -1,4 +1,4 @@
-import { withAppClient } from '@/lib/read-model/db';
+import { parallelAppClients, withAppClient } from '@/lib/read-model/db';
 import { DEFAULT_DEFECTIVE_MATERIALS } from '@/modules/mb51-aging/fifo';
 import {
   DEFAULT_PARAM_HASH,
@@ -147,16 +147,11 @@ export async function fetchMb51Meta(importId?: string | null): Promise<{
   latestImport: Mb51AgingImportMeta | null;
   imports: Mb51AgingImportMeta[];
 }> {
-  return withAppClient(
-    async (client) => {
-      const [imports, latestImport] = await Promise.all([
-        listImportsOn(client),
-        resolveImportOn(client, importId),
-      ]);
-      return { latestImport, imports };
-    },
+  const [imports, latestImport] = await parallelAppClients(
+    [(client) => listImportsOn(client), (client) => resolveImportOn(client, importId)],
     { statementTimeoutMs: LOAD_MS }
   );
+  return { latestImport, imports };
 }
 
 async function loadSnapshotSummary(
@@ -199,15 +194,15 @@ export async function fetchMb51Summary(
   params: Mb51AgingReportParams | null;
   imports: Mb51AgingImportMeta[];
 }> {
+  const [imports, latestImport] = await parallelAppClients(
+    [(client) => listImportsOn(client), (client) => resolveImportOn(client, importId)],
+    { statementTimeoutMs: LOAD_MS }
+  );
+  if (!latestImport) {
+    return { latestImport: null, summary: null, params: null, imports };
+  }
   return withAppClient(
     async (client) => {
-      const [imports, latestImport] = await Promise.all([
-        listImportsOn(client),
-        resolveImportOn(client, importId),
-      ]);
-      if (!latestImport) {
-        return { latestImport: null, summary: null, params: null, imports };
-      }
       const snap = await loadSnapshotSummary(client, latestImport.id, paramHash);
       return {
         latestImport: { ...latestImport, snapshotReady: !!snap },
@@ -780,25 +775,24 @@ export async function fetchMb51Facets(opts?: {
       }
 
       const empty: { id: string; text: string }[] = [];
-      const [plants, vendors, groups, materialsRaw, movements] = await Promise.all([
-        want.has('plants') ? distinct('plant', `plant`) : Promise.resolve(empty),
-        want.has('vendors') ? distinctVendors() : Promise.resolve(empty),
-        want.has('groups')
-          ? distinct('material_group', `material_group`)
-          : Promise.resolve(empty),
-        want.has('materials')
-          ? distinct(
-              'material',
-              `material || ' - ' || coalesce(nullif(material_description,''), '')`
-            )
-          : Promise.resolve(empty),
-        want.has('movements')
-          ? distinct(
-              'movement_type',
-              `movement_type || coalesce(' - ' || nullif(movement_type_text,''), '')`
-            )
-          : Promise.resolve(empty),
-      ]);
+      // Sequential on one client — pg forbids concurrent client.query() (Vercel / pg@9).
+      const plants = want.has('plants') ? await distinct('plant', `plant`) : empty;
+      const vendors = want.has('vendors') ? await distinctVendors() : empty;
+      const groups = want.has('groups')
+        ? await distinct('material_group', `material_group`)
+        : empty;
+      const materialsRaw = want.has('materials')
+        ? await distinct(
+            'material',
+            `material || ' - ' || coalesce(nullif(material_description,''), '')`
+          )
+        : empty;
+      const movements = want.has('movements')
+        ? await distinct(
+            'movement_type',
+            `movement_type || coalesce(' - ' || nullif(movement_type_text,''), '')`
+          )
+        : empty;
 
       let materials = materialsRaw;
       // Seed defective codes only on full (non-search) materials load.

@@ -83,6 +83,32 @@ export function periodDays(dateFrom: string, dateTo: string): number {
   return Math.floor((end.getTime() - start.getTime()) / 86_400_000) + 1;
 }
 
+/**
+ * Daemon incremental window from sync_state.last_addedon (CRM daddedon watermark).
+ * Small overlap only — never re-pull months of history every loop.
+ */
+export function transactionEntryIncrementalFrom(params: {
+  lastAddedon: Date | null;
+  endDate: string;
+  startDate: string;
+  overlapDays?: number;
+  fallbackRecentDays?: number;
+}): string {
+  const overlapDays = Math.max(0, Math.floor(params.overlapDays ?? 1));
+  const fallbackRecentDays = Math.max(1, Math.floor(params.fallbackRecentDays ?? 14));
+  let from: string;
+  if (params.lastAddedon && !Number.isNaN(params.lastAddedon.getTime())) {
+    const d = new Date(params.lastAddedon);
+    d.setUTCDate(d.getUTCDate() - overlapDays);
+    from = d.toISOString().slice(0, 10);
+  } else {
+    const d = new Date(`${params.endDate}T00:00:00Z`);
+    d.setUTCDate(d.getUTCDate() - fallbackRecentDays);
+    from = d.toISOString().slice(0, 10);
+  }
+  return from < params.startDate ? params.startDate : from;
+}
+
 /** Parse CRM date (dd/mm/yyyy[ hh:mm:ss]) → Date or null. Used for daddedon + WarrantyStartDate. */
 export function parseCrmDaddedon(raw: unknown): Date | null {
   if (raw == null || raw === '') return null;

@@ -227,6 +227,17 @@ export async function withAppClient<T>(
   }
 }
 
+/**
+ * Run independent DB tasks in parallel. Each task gets its own PoolClient —
+ * pg forbids concurrent client.query() on one connection (deprecated → removed in pg@9).
+ */
+export function parallelAppClients<const T extends readonly unknown[]>(
+  tasks: { [K in keyof T]: (client: pg.PoolClient) => Promise<T[K]> },
+  opts?: { statementTimeoutMs?: number }
+): Promise<T> {
+  return Promise.all(tasks.map((fn) => withAppClient(fn, opts))) as unknown as Promise<T>;
+}
+
 export async function withAppTransaction<T>(
   fn: (client: pg.PoolClient) => Promise<T>,
   opts?: { statementTimeoutMs?: number }

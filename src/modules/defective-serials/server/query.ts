@@ -1,4 +1,4 @@
-import { withAppClient } from '@/lib/read-model/db';
+import { parallelAppClients, withAppClient } from '@/lib/read-model/db';
 import { shouldRestrictToAssignedOffices } from '@/sql/trhcalls/office-security';
 import type {
   DefectiveSerialRow,
@@ -290,28 +290,28 @@ export async function fetchDefectiveSerialsOptions(scope: {
   isHod: boolean;
   assignedOffices: string[];
 }): Promise<DefectiveSerialsOptionsResponse> {
-  return withAppClient(async (client) => {
-    await ensureDefectiveSerialsTable(client);
-    const base: DefectiveSerialsFilters = {
-      status: 'all',
-      search: '',
-      startDate: scope.startDate,
-      endDate: scope.endDate,
-      plants: [],
-      branches: [],
-      callTypes: [],
-      page: 1,
-      pageSize: 1,
-      isHod: scope.isHod,
-      assignedOffices: scope.assignedOffices,
-    };
-    const { where, params } = buildWhere(base, {
-      includeStatus: false,
-      includeSearch: false,
-    });
-    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  await withAppClient((client) => ensureDefectiveSerialsTable(client));
+  const base: DefectiveSerialsFilters = {
+    status: 'all',
+    search: '',
+    startDate: scope.startDate,
+    endDate: scope.endDate,
+    plants: [],
+    branches: [],
+    callTypes: [],
+    page: 1,
+    pageSize: 1,
+    isHod: scope.isHod,
+    assignedOffices: scope.assignedOffices,
+  };
+  const { where, params } = buildWhere(base, {
+    includeStatus: false,
+    includeSearch: false,
+  });
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
-    const [plants, branches, callTypes] = await Promise.all([
+  const [plants, branches, callTypes] = await parallelAppClients([
+    (client) =>
       client.query<{ plant_code: string }>(
         `
         SELECT DISTINCT btrim(${EFF_PLANT}) AS plant_code
@@ -322,6 +322,7 @@ export async function fetchDefectiveSerialsOptions(scope: {
         `,
         params
       ),
+    (client) =>
       client.query<{ branch_name: string }>(
         `
         SELECT DISTINCT btrim(${EFF_BRANCH}) AS branch_name
@@ -332,6 +333,7 @@ export async function fetchDefectiveSerialsOptions(scope: {
         `,
         params
       ),
+    (client) =>
       client.query<{ call_type: string }>(
         `
         SELECT DISTINCT btrim(${EFF_CALL_TYPE}) AS call_type
@@ -342,12 +344,11 @@ export async function fetchDefectiveSerialsOptions(scope: {
         `,
         params
       ),
-    ]);
+  ]);
 
-    return {
-      plants: plants.rows.map((r) => r.plant_code),
-      branches: branches.rows.map((r) => r.branch_name),
-      callTypes: callTypes.rows.map((r) => r.call_type),
-    };
-  });
+  return {
+    plants: plants.rows.map((r) => r.plant_code),
+    branches: branches.rows.map((r) => r.branch_name),
+    callTypes: callTypes.rows.map((r) => r.call_type),
+  };
 }

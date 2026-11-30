@@ -468,9 +468,9 @@ export async function fetchAthenaReasonDateMatrix(
       ? `(a.reconciliation_status = 'INVALID_DATA' AND NOT EXISTS (SELECT 1 FROM unnest($${treatIdx}::text[]) AS p WHERE a.failure_reason ILIKE (p || '%')))`
       : `(a.reconciliation_status = 'INVALID_DATA')`;
 
-    const [res, statusRes] = await Promise.all([
-      client.query<{ reason: string; day: string; count: string }>(
-        `
+    // Sequential — same PoolClient cannot run concurrent query() (pg@9).
+    const res = await client.query<{ reason: string; day: string; count: string }>(
+      `
       SELECT
         CASE
           WHEN a.failure_reason ILIKE 'Call is Already Open%' THEN 'Call is Already Open'
@@ -483,15 +483,15 @@ export async function fetchAthenaReasonDateMatrix(
       GROUP BY reason, day
       ORDER BY reason ASC, day ASC
       `,
-        values
-      ),
-      client.query<{
-        day: string;
-        registered: string;
-        not_registered: string;
-        invalid_data: string;
-      }>(
-        `
+      values
+    );
+    const statusRes = await client.query<{
+      day: string;
+      registered: string;
+      not_registered: string;
+      invalid_data: string;
+    }>(
+      `
       SELECT
         TO_CHAR(a.call_date::date, 'YYYY-MM-DD') AS day,
         COUNT(*) FILTER (WHERE ${regCond})::text AS registered,
@@ -501,9 +501,8 @@ export async function fetchAthenaReasonDateMatrix(
       GROUP BY day
       ORDER BY day ASC
       `,
-        statusValues
-      ),
-    ]);
+      statusValues
+    );
 
     const byReason = new Map<string, { total: number; byDate: Record<string, number> }>();
     const columnTotals: Record<string, number> = Object.fromEntries(dates.map((d) => [d, 0]));

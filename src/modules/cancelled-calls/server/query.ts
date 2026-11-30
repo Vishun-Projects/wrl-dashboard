@@ -1,4 +1,4 @@
-import { withAppClient } from '@/lib/read-model/db';
+import { parallelAppClients, withAppClient } from '@/lib/read-model/db';
 import { CANCELLED_CALL_REGISTER_ENTITY } from '@/modules/cancelled-calls/server/sync/constants';
 import { shouldRestrictToAssignedOffices } from '@/sql/trhcalls/office-security';
 import type {
@@ -256,48 +256,50 @@ export async function fetchCancelledCallsSummary(
   filters: CancelledCallsFilters
 ): Promise<CancelledCallsSummary> {
   const { where, params } = buildFilterSql(filters);
-  const [agg, health] = await Promise.all([
-    withAppClient(async (client) => {
-      const [totalRes, branchRes, typeRes] = await Promise.all([
-        client.query<{ total: number | string }>(
-          `SELECT count(*)::int AS total ${FROM_TABLE} WHERE ${where}`,
-          params
-        ),
-        client.query<{ label: string; count: number | string }>(
-          `SELECT coalesce(nullif(btrim(c.branch_name), ''), '(unknown)') AS label,
-                  count(*)::int AS count
-           ${FROM_TABLE}
-           WHERE ${where}
-           GROUP BY 1
-           ORDER BY count DESC, label
-           LIMIT 50`,
-          params
-        ),
-        client.query<{ label: string; count: number | string }>(
-          `SELECT coalesce(nullif(btrim(c.call_type), ''), '(unknown)') AS label,
-                  count(*)::int AS count
-           ${FROM_TABLE}
-           WHERE ${where}
-           GROUP BY 1
-           ORDER BY count DESC, label
-           LIMIT 50`,
-          params
-        ),
-      ]);
-      return {
-        total: Number(totalRes.rows[0]?.total ?? 0),
-        byBranch: branchRes.rows.map((r) => ({
-          label: r.label,
-          count: Number(r.count) || 0,
-        })),
-        byCallType: typeRes.rows.map((r) => ({
-          label: r.label,
-          count: Number(r.count) || 0,
-        })),
-      };
-    }),
+  const [totalRes, branchRes, typeRes, health] = await Promise.all([
+    withAppClient((client) =>
+      client.query<{ total: number | string }>(
+        `SELECT count(*)::int AS total ${FROM_TABLE} WHERE ${where}`,
+        params
+      )
+    ),
+    withAppClient((client) =>
+      client.query<{ label: string; count: number | string }>(
+        `SELECT coalesce(nullif(btrim(c.branch_name), ''), '(unknown)') AS label,
+                count(*)::int AS count
+         ${FROM_TABLE}
+         WHERE ${where}
+         GROUP BY 1
+         ORDER BY count DESC, label
+         LIMIT 50`,
+        params
+      )
+    ),
+    withAppClient((client) =>
+      client.query<{ label: string; count: number | string }>(
+        `SELECT coalesce(nullif(btrim(c.call_type), ''), '(unknown)') AS label,
+                count(*)::int AS count
+         ${FROM_TABLE}
+         WHERE ${where}
+         GROUP BY 1
+         ORDER BY count DESC, label
+         LIMIT 50`,
+        params
+      )
+    ),
     fetchCancelledCallsHealth(),
   ]);
+  const agg = {
+    total: Number(totalRes.rows[0]?.total ?? 0),
+    byBranch: branchRes.rows.map((r) => ({
+      label: r.label,
+      count: Number(r.count) || 0,
+    })),
+    byCallType: typeRes.rows.map((r) => ({
+      label: r.label,
+      count: Number(r.count) || 0,
+    })),
+  };
 
   return {
     total: agg.total,
@@ -410,8 +412,8 @@ export async function fetchCancelledCallsFilterOptions(scope: {
     params.push(scope.assignedOffices.map(Number));
   }
 
-  return withAppClient(async (client) => {
-    const [branches, franchisees, partyProfiles, callTypes] = await Promise.all([
+  const [branches, franchisees, partyProfiles, callTypes] = await parallelAppClients([
+    (client) =>
       client.query<{ branch_name: string }>(
         `
         SELECT DISTINCT btrim(c.branch_name) AS branch_name
@@ -423,6 +425,7 @@ export async function fetchCancelledCallsFilterOptions(scope: {
       `,
         params
       ),
+    (client) =>
       client.query<{ vendor_code: string; franchisee_name: string }>(
         `
         SELECT
@@ -437,6 +440,7 @@ export async function fetchCancelledCallsFilterOptions(scope: {
       `,
         params
       ),
+    (client) =>
       client.query<{ party_profile: string }>(
         `
         SELECT DISTINCT btrim(c.account) AS party_profile
@@ -449,6 +453,7 @@ export async function fetchCancelledCallsFilterOptions(scope: {
       `,
         params
       ),
+    (client) =>
       client.query<{ call_type: string }>(
         `
         SELECT DISTINCT btrim(c.call_type) AS call_type
@@ -460,16 +465,15 @@ export async function fetchCancelledCallsFilterOptions(scope: {
       `,
         params
       ),
-    ]);
-    return {
-      branches: branches.rows.map((r) => r.branch_name),
-      franchisees: franchisees.rows.map((r) => ({
-        vendorCode: r.vendor_code,
-        name: r.franchisee_name,
-        label: formatCancelledCallFranchisee(r.vendor_code, r.franchisee_name),
-      })),
-      partyProfiles: partyProfiles.rows.map((r) => r.party_profile),
-      callTypes: callTypes.rows.map((r) => r.call_type),
-    };
-  });
+  ]);
+  return {
+    branches: branches.rows.map((r) => r.branch_name),
+    franchisees: franchisees.rows.map((r) => ({
+      vendorCode: r.vendor_code,
+      name: r.franchisee_name,
+      label: formatCancelledCallFranchisee(r.vendor_code, r.franchisee_name),
+    })),
+    partyProfiles: partyProfiles.rows.map((r) => r.party_profile),
+    callTypes: callTypes.rows.map((r) => r.call_type),
+  };
 }

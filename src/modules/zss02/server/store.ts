@@ -1,4 +1,4 @@
-import { withAppClient } from '@/lib/read-model/db';
+import { parallelAppClients, withAppClient } from '@/lib/read-model/db';
 import { isPlantInScope } from '@/modules/zss02/server/office-scope';
 import type {
   Zss02ImportMeta,
@@ -376,35 +376,37 @@ async function resolveRowFilters(
 export async function fetchZss02Options(
   allowedPlants: string[] | null
 ): Promise<Zss02OptionsResponse> {
-  const [dbOpts, latestLoanDate] = await Promise.all([
-    withAppClient(async (client) => {
-      const scope =
-        allowedPlants != null ? `WHERE plant = ANY($1::text[])` : '';
-      const params = allowedPlants != null ? [allowedPlants] : [];
+  const scope = allowedPlants != null ? `WHERE plant = ANY($1::text[])` : '';
+  const params = allowedPlants != null ? [allowedPlants] : [];
 
-      const [plants, vendors, materials] = await Promise.all([
-        client.query<{ plant: string }>(
-          `SELECT DISTINCT plant FROM zss02_rows ${scope} ORDER BY plant`,
-          params
-        ),
-        client.query<{ vendor_no: string; vendor_name: string }>(
-          `
+  const [dbOpts, latestLoanDate] = await Promise.all([
+    (async () => {
+      const [plants, vendors, materials] = await parallelAppClients([
+        (client) =>
+          client.query<{ plant: string }>(
+            `SELECT DISTINCT plant FROM zss02_rows ${scope} ORDER BY plant`,
+            params
+          ),
+        (client) =>
+          client.query<{ vendor_no: string; vendor_name: string }>(
+            `
           SELECT DISTINCT vendor_no, vendor_name
           FROM zss02_rows
           ${scope}
           ORDER BY vendor_no
           `,
-          params
-        ),
-        client.query<{ material: string; material_description: string }>(
-          `
+            params
+          ),
+        (client) =>
+          client.query<{ material: string; material_description: string }>(
+            `
           SELECT DISTINCT material, material_description
           FROM zss02_rows
           ${scope}
           ORDER BY material
           `,
-          params
-        ),
+            params
+          ),
       ]);
 
       return {
@@ -424,7 +426,7 @@ export async function fetchZss02Options(
               : r.material,
           })),
       };
-    }),
+    })(),
     fetchLatestLoanDate(allowedPlants),
   ]);
 
