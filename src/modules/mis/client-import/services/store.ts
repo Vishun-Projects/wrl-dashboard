@@ -1,10 +1,14 @@
 import { withAppClient, appDatabaseBulkStatementTimeoutMs } from '@/lib/read-model/db';
 import { deleteImportFile, saveImportFile } from '@/modules/mis/client-import/services/file-store';
 import { saveBatchFileBlob } from '@/modules/mis/client-import/services/batch-file';
-import { recomputeBatchRowStatsForSource } from '@/modules/mis/client-import/services/config';
+import {
+  applyNewBatchRowStats,
+  recomputeBatchRowStatsForSource,
+} from '@/modules/mis/client-import/services/config';
 import type { ImportResult, NormalizedClientRow } from '@/modules/mis/client-import/services/types';
 
-const INSERT_BATCH_SIZE = 500;
+/** pg max ~65k params; 15 cols/row → stay under ~4k rows/statement. */
+const INSERT_BATCH_SIZE = 2000;
 
 export async function storeImportBatch(params: {
   sourceId: string;
@@ -32,6 +36,15 @@ export async function storeImportBatch(params: {
     let batchId = '';
     let storedFilePath: string | null = null;
     try {
+      await client.query(
+        `
+        UPDATE mis_client_import_batches
+        SET is_active = false
+        WHERE source_id = $1::uuid AND is_active = true AND status = 'completed'
+        `,
+        [sourceId]
+      );
+
       const batchRes = await client.query<{ batch_id: string }>(
         `
         INSERT INTO mis_client_import_batches
@@ -86,32 +99,19 @@ export async function storeImportBatch(params: {
           );
         });
 
+        // Fresh batch_id — plain INSERT (ON CONFLICT upsert was pure overhead).
         await client.query(
           `
           INSERT INTO mis_client_import_rows
             (batch_id, source_id, call_key, logged_at, solved_at, status_bucket, status_label,
              region, state, branch_label, complaint, call_type, is_part_pending, engineer_name, raw)
           VALUES ${placeholders.join(', ')}
-          ON CONFLICT (batch_id, call_key) DO UPDATE SET
-            source_id = EXCLUDED.source_id,
-            logged_at = EXCLUDED.logged_at,
-            solved_at = EXCLUDED.solved_at,
-            status_bucket = EXCLUDED.status_bucket,
-            status_label = EXCLUDED.status_label,
-            region = EXCLUDED.region,
-            state = EXCLUDED.state,
-            branch_label = EXCLUDED.branch_label,
-            complaint = EXCLUDED.complaint,
-            call_type = EXCLUDED.call_type,
-            is_part_pending = EXCLUDED.is_part_pending,
-            engineer_name = EXCLUDED.engineer_name,
-            raw = EXCLUDED.raw
           `,
           values
         );
       }
 
-      await recomputeBatchRowStatsForSource(sourceId, client);
+      await applyNewBatchRowStats(sourceId, batchId, client);
       await client.query('COMMIT');
 
       try {

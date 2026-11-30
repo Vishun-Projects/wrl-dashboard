@@ -63,24 +63,28 @@ export async function POST(request: Request) {
     /* cookie clear above is enough for logout */
   }
 
-  await finishSessionAudit({
-    sessionId: audit.sessionId,
-    userId: user?.id ?? null,
-    endedReason: 'sign_out',
-    status: 'ended',
-  }).catch(() => {});
-  await logSecurityEventBestEffort({
-    eventType: 'auth.sign_out',
-    result: 'success',
-    actorUserId: user?.id ?? null,
-    actorEmail: user?.email ?? null,
-    sessionId: audit.sessionId,
-    route: audit.route,
-    method: audit.method,
-    ip: audit.ip,
-    userAgent: audit.userAgent,
-    statusCode: 200,
-  });
+  // Anonymous POST /api/auth/sign-out (HeadlessChrome / AWS probes) is not a real logout —
+  // clear cookies silently and do not spam Activity Log as "Signed out".
+  if (user?.id) {
+    await finishSessionAudit({
+      sessionId: audit.sessionId,
+      userId: user.id,
+      endedReason: 'sign_out',
+      status: 'ended',
+    }).catch(() => {});
+    await logSecurityEventBestEffort({
+      eventType: 'auth.sign_out',
+      result: 'success',
+      actorUserId: user.id,
+      actorEmail: user.email ?? null,
+      sessionId: audit.sessionId,
+      route: audit.route,
+      method: audit.method,
+      ip: audit.ip,
+      userAgent: audit.userAgent,
+      statusCode: 200,
+    });
+  }
 
   return NextResponse.json({ ok: true });
 }

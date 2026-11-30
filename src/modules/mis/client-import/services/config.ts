@@ -128,7 +128,75 @@ export async function listSourceBatches(sourceCode: string): Promise<BatchMeta[]
   });
 }
 
-/** Recompute denormalized active/new counts for every completed batch of a source. */
+/**
+ * After a new completed upload: bump the new batch stats and peel active counts
+ * off prior batches that lost keys — O(new rows), not O(all historical coke rows).
+ */
+export async function applyNewBatchRowStats(
+  sourceId: string,
+  newBatchId: string,
+  client: import('pg').PoolClient
+): Promise<void> {
+  await client.query(
+    `
+    WITH new_keys AS (
+      SELECT call_key
+      FROM mis_client_import_rows
+      WHERE batch_id = $2::uuid
+    ),
+    prev_active AS (
+      SELECT DISTINCT ON (r.call_key)
+        r.batch_id,
+        r.call_key
+      FROM mis_client_import_rows r
+      INNER JOIN mis_client_import_batches b ON b.batch_id = r.batch_id
+      INNER JOIN new_keys nk ON nk.call_key = r.call_key
+      WHERE r.source_id = $1::uuid
+        AND b.status = 'completed'
+        AND r.batch_id <> $2::uuid
+      ORDER BY r.call_key, b.created_at DESC
+    ),
+    lost AS (
+      SELECT batch_id, count(*)::int AS n
+      FROM prev_active
+      GROUP BY batch_id
+    ),
+    peel AS (
+      UPDATE mis_client_import_batches b
+      SET active_row_count = GREATEST(0, b.active_row_count - lost.n)
+      FROM lost
+      WHERE lost.batch_id = b.batch_id
+      RETURNING 1
+    ),
+    new_stats AS (
+      SELECT
+        (SELECT count(*)::int FROM new_keys) AS active_rows,
+        (
+          SELECT count(*)::int
+          FROM new_keys nk
+          WHERE NOT EXISTS (
+            SELECT 1
+            FROM mis_client_import_rows r
+            INNER JOIN mis_client_import_batches b ON b.batch_id = r.batch_id
+            WHERE r.source_id = $1::uuid
+              AND r.call_key = nk.call_key
+              AND b.status = 'completed'
+              AND r.batch_id <> $2::uuid
+          )
+        ) AS new_rows
+    )
+    UPDATE mis_client_import_batches b
+    SET
+      active_row_count = new_stats.active_rows,
+      new_row_count = new_stats.new_rows
+    FROM new_stats
+    WHERE b.batch_id = $2::uuid
+    `,
+    [sourceId, newBatchId]
+  );
+}
+
+/** Full window recompute (delete / repair). Prefer applyNewBatchRowStats on upload. */
 export async function recomputeBatchRowStatsForSource(
   sourceId: string,
   client?: import('pg').PoolClient
