@@ -299,7 +299,7 @@ export function MisEmailComposer({ settings, prefs, onPrefsChange, onSaved }: Pr
             : err instanceof Error
               ? err.message
               : 'Failed to load live figures';
-          setLivePreviewError(message || 'Failed to load live figures');
+          setLivePreviewError(message || 'Failed to load as-on figures');
         })
         .finally(() => {
           if (!controller.signal.aborted) {
@@ -936,7 +936,7 @@ export function MisEmailComposer({ settings, prefs, onPrefsChange, onSaved }: Pr
             <span className="truncate text-stone-400">
               ·{' '}
               {livePreview
-                ? 'Live figures'
+                ? `As on ${livePreview.dateRange.endDate}`
                 : livePreviewLoading
                   ? 'Loading figures…'
                   : livePreviewError
@@ -953,7 +953,7 @@ export function MisEmailComposer({ settings, prefs, onPrefsChange, onSaved }: Pr
                 </span>
               ) : livePreview ? (
                 <span className="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] text-emerald-700">
-                  Live
+                  As on
                 </span>
               ) : livePreviewError ? (
                 <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-800">

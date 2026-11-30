@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Midnight CRM delta MAIL — after successful midnight sync (or 07:30 fallback cron).
-# Always attempts the report mail when invoked.
+# Midnight verify SUCCESS mail — light ops alert only (no Excel / regional workbook).
+# Invoked after verify OK (00:00 job) or 07:30 fallback when marker exists.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,69 +31,64 @@ else
 fi
 
 export NODE_ENV=production
-# YTD register workbook ~230k+ rows — 8GB was tight when two mailers raced (exit 137).
-export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=12288}"
 export TZ="${TZ:-Asia/Kolkata}"
 TODAY="$(TZ=Asia/Kolkata date +%F)"
 STAMP="$(TZ=Asia/Kolkata date -Iseconds)"
 
+if [[ -z "${MIDNIGHT_SYNC_AS_OF:-}" ]]; then
+  if TZ=Asia/Kolkata date -d yesterday +%Y-%m-%d >/dev/null 2>&1; then
+    AS_OF="$(TZ=Asia/Kolkata date -d yesterday +%Y-%m-%d)"
+  else
+    AS_OF="$(TZ=Asia/Kolkata date -v-1d +%Y-%m-%d)"
+  fi
+else
+  AS_OF="$MIDNIGHT_SYNC_AS_OF"
+fi
+export AS_OF
+export MIDNIGHT_SYNC_AS_OF="$AS_OF"
+
 MAIL_MARKER="${_LOG_ROOT}/shared/logs/midnight-crm-delta-mailed-${TODAY}"
 MAIL_LOCK="${_LOG_ROOT}/shared/logs/midnight-crm-delta-mail.lock"
+VERIFY_OK="${_LOG_ROOT}/shared/logs/midnight-crm-verify-ok-${AS_OF}"
 mkdir -p "$(dirname "$MAIL_MARKER")"
 
 if [[ -f "$MAIL_MARKER" && "${MIDNIGHT_MAIL_FORCE:-}" != "1" ]]; then
-  echo "[${STAMP}] SKIP — CRM delta mail already sent today"
+  echo "[${STAMP}] SKIP — verify SUCCESS mail already sent today"
   echo "=== midnight-crm-delta complete ==="
   exit 0
 fi
 
 # Don't send SUCCESS after a 07:30 FAILED for the same AS_OF (unless force heal).
-if [[ -z "${MIDNIGHT_SYNC_AS_OF:-}" ]]; then
-  if TZ=Asia/Kolkata date -d yesterday +%Y-%m-%d >/dev/null 2>&1; then
-    _fail_as_of="$(TZ=Asia/Kolkata date -d yesterday +%Y-%m-%d)"
-  else
-    _fail_as_of="$(TZ=Asia/Kolkata date -v-1d +%Y-%m-%d)"
-  fi
-else
-  _fail_as_of="$MIDNIGHT_SYNC_AS_OF"
-fi
-_fail_marker="${_LOG_ROOT}/shared/logs/midnight-regional-fail-mailed-${_fail_as_of}"
+_fail_marker="${_LOG_ROOT}/shared/logs/midnight-regional-fail-mailed-${AS_OF}"
 if [[ -f "$_fail_marker" && "${MIDNIGHT_MAIL_FORCE:-}" != "1" ]]; then
-  echo "[${STAMP}] SKIP — FAILED already mailed for AS_OF=${_fail_as_of}"
+  echo "[${STAMP}] SKIP — FAILED already mailed for AS_OF=${AS_OF}"
   echo "=== midnight-crm-delta complete ==="
   exit 0
 fi
 
-# One workbook at a time — primary + fallback used to double-start at 07:30 → OOM 137.
+if [[ ! -f "$VERIFY_OK" && "${MIDNIGHT_MAIL_FORCE:-}" != "1" ]]; then
+  echo "FATAL: verify marker missing (${VERIFY_OK}) — refuse SUCCESS" >&2
+  exit 1
+fi
+
 exec 9>"$MAIL_LOCK"
 if ! flock -n 9; then
-  echo "[${STAMP}] SKIP — another midnight CRM delta mailer holds ${MAIL_LOCK}"
+  echo "[${STAMP}] SKIP — another midnight status mailer holds ${MAIL_LOCK}"
   exit 0
 fi
 
-echo "=== midnight-crm-delta mail $(TZ=Asia/Kolkata date -Iseconds) TZ=${TZ:-system} ==="
+echo "=== midnight-crm-delta mail $(TZ=Asia/Kolkata date -Iseconds) TZ=${TZ:-system} AS_OF=${AS_OF} (status only) ==="
 
 # shellcheck source=vps-cron-gate.sh
 source "${SCRIPT_DIR}/vps-cron-gate.sh"
 vps_cron_gate_allow midnight_crm_delta_mail || exit 0
 
-if ! command -v npm >/dev/null 2>&1; then
-  echo "FATAL: npm not found on PATH" >&2
+# shellcheck source=midnight-regional-fail-mail.inc.sh
+source "${SCRIPT_DIR}/midnight-regional-fail-mail.inc.sh"
+if ! send_midnight_verify_ok_mail; then
+  echo "FATAL: midnight verify SUCCESS mail send failed" >&2
   exit 1
 fi
 
-cd "$CODE_ROOT"
-
-set +e
-npm run mis-email:midnight-crm-delta
-rc=$?
-set -e
-
-if [[ "$rc" -ne 0 ]]; then
-  echo "FATAL: midnight CRM delta mail exited with code ${rc}" >&2
-  exit "$rc"
-fi
-
 touch "$MAIL_MARKER"
-
 echo "=== midnight-crm-delta complete ==="

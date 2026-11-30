@@ -21,6 +21,7 @@ import { withClient } from '@/lib/read-model/db';
 
 const DEFAULT_START = '2024-01-01';
 const GAP_RATIO = Number(process.env.SYNC_HOT_GAP_RATIO ?? 0.98) || 0.98;
+/** Default 20 skips tiny day shortfalls; midnight repair sets SYNC_HOT_GAP_MIN=1. */
 const MIN_GAP = Math.max(1, Number(process.env.SYNC_HOT_GAP_MIN ?? 20) || 20);
 const TRN_CHUNK = Math.max(10, Number(process.env.SYNC_PIPELINE_TRN_CHUNK ?? 40) || 40);
 /** CRM mstfixedselection ncode for INSTALLATION CALL (resolved once at runtime). */

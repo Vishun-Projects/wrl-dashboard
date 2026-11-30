@@ -136,8 +136,8 @@ echo "[${STAMP}] FAIL — ${reason}"
 
 cd "$CODE"
 export VPS_OPS_ALERT_TO="$ALERT_TO"
-export VPS_OPS_ALERT_SUBJECT="ALERT: Midnight CRM sync/report missing — ${TODAY}"
-export VPS_OPS_ALERT_BODY="Midnight calls sync + CRM delta did not complete successfully.
+export VPS_OPS_ALERT_SUBJECT="ALERT: Midnight verify status missing — ${TODAY}"
+export VPS_OPS_ALERT_BODY="Midnight sync/verify SUCCESS mail did not complete.
 
 Date (IST): ${TODAY}
 Checked at: ${STAMP}
@@ -146,8 +146,8 @@ Reason: ${reason}
 Log: ${LOG}
 
 Expected:
-  00:00 IST — nightly-ytd-calls-export.sh (sync only)
-  00:15 IST — midnight-crm-delta-mail.sh (always mail + complete marker)
+  00:00 IST — nightly-ytd-calls-export.sh (sync + verify)
+  ≥07:30 IST — light SUCCESS/FAILED verify-marker mail (no Excel)
 Watchdog: this script at 00:30 and 02:00 IST (alert only if broken)
 
 Manual check:

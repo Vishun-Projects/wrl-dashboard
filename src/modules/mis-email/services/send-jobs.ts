@@ -19,6 +19,8 @@ export type MisEmailSendJob = {
 };
 
 const JOB_TTL_MS = 30 * 60 * 1000;
+/** queued/running longer than this are dead (serverless kill / hung compose). */
+export const MIS_EMAIL_SEND_STALE_MS = 12 * 60 * 1000;
 
 type DbMisEmailSendJobRow = {
   job_id: string;
@@ -121,7 +123,49 @@ function pruneMemoryJobs(now = Date.now()): void {
   }
 }
 
+/** Mark hung queued/running jobs failed so Profile send is not stuck forever. */
+export async function failStaleMisEmailSendJobs(
+  olderThanMs = MIS_EMAIL_SEND_STALE_MS
+): Promise<number> {
+  const cutoff = new Date(Date.now() - olderThanMs);
+  if (await ensureMisEmailSendJobsSchema()) {
+    const rows = (await prisma.$queryRawUnsafe<Array<{ job_id: string }>>(
+      `
+      UPDATE public.mis_email_send_jobs
+      SET status = 'failed',
+          message = 'Timed out — send did not finish (try again)',
+          error_message = 'stale_job_timeout',
+          updated_at = now()
+      WHERE status IN ('queued', 'running')
+        AND updated_at < $1::timestamptz
+      RETURNING job_id
+      `,
+      cutoff.toISOString()
+    )) as Array<{ job_id: string }>;
+    return rows.length;
+  }
+
+  pruneMemoryJobs();
+  let n = 0;
+  const now = Date.now();
+  for (const job of memoryJobs.values()) {
+    if (
+      (job.status === 'queued' || job.status === 'running') &&
+      now - job.updatedAt > olderThanMs
+    ) {
+      job.status = 'failed';
+      job.message = 'Timed out — send did not finish (try again)';
+      job.error = 'stale_job_timeout';
+      job.updatedAt = now;
+      activeJobByUser.delete(job.userId);
+      n += 1;
+    }
+  }
+  return n;
+}
+
 async function findActiveJobForUser(userId: string): Promise<MisEmailSendJob | null> {
+  await failStaleMisEmailSendJobs();
   if (await ensureMisEmailSendJobsSchema()) {
     const rows = (await prisma.$queryRawUnsafe<DbMisEmailSendJobRow[]>(
       `
@@ -222,6 +266,7 @@ export async function updateMisEmailSendJob(
 }
 
 export async function getMisEmailSendJob(jobId: string, userId: string): Promise<MisEmailSendJob | null> {
+  await failStaleMisEmailSendJobs();
   if (await ensureMisEmailSendJobsSchema()) {
     const rows = (await prisma.$queryRawUnsafe<DbMisEmailSendJobRow[]>(
       `
@@ -250,6 +295,7 @@ export async function getMisEmailSendJobById(jobId: string): Promise<MisEmailSen
     return null;
   }
 
+  await failStaleMisEmailSendJobs();
   if (await ensureMisEmailSendJobsSchema()) {
     const rows = (await prisma.$queryRawUnsafe<DbMisEmailSendJobRow[]>(
       `

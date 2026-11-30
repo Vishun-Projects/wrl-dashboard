@@ -18,6 +18,14 @@ import {
   HOT_OFFICE_JOINS_SQL,
   HOT_RESOLVED_REGION_SQL,
 } from '@/sql/read-model/hot-region';
+import {
+  hotOpenAsOfSql,
+  hotStatusBucketAsOfSql,
+} from '@/sql/read-model/hot-status-as-of';
+
+function summaryStatus(periodEndParam: string): string {
+  return `(${hotStatusBucketAsOfSql('h', periodEndParam)})`;
+}
 
 export type SummaryQueryParams = {
   startDate?: string | null;
@@ -152,6 +160,7 @@ export async function querySummaryDashboard(params: SummaryQueryParams): Promise
   const officeFilter = buildOfficeFilter(params, 'h', 3, 'nofficeid');
   const callTypeFilter = buildCallTypeFilter(params, 'h', officeFilter.nextIdx);
   const values = [periodStart, periodEnd, ...officeFilter.values, ...callTypeFilter.values];
+  const st = summaryStatus('$2');
 
   const branchRows = await prisma.$queryRawUnsafeBulk<
     Array<{
@@ -178,19 +187,19 @@ export async function querySummaryDashboard(params: SummaryQueryParams): Promise
       ${HOT_MAIN_BRANCH_NAME_SQL} AS branch,
       ${HOT_RESOLVED_REGION_SQL} AS region,
       count(*)::int AS total_calls,
-      count(*) FILTER (WHERE h.status_bucket IN ('solved', 'tech_solved'))::int AS solved_calls,
-      count(*) FILTER (WHERE h.status_bucket = 'cancelled')::int AS cancelled_calls,
-      count(*) FILTER (WHERE h.status_bucket IN ('open_unallocated', 'assigned'))::int AS open_calls,
-      count(*) FILTER (WHERE h.status_bucket = 'tech_solved')::int AS tech_solved_calls,
+      count(*) FILTER (WHERE ${st} IN ('solved', 'tech_solved'))::int AS solved_calls,
+      count(*) FILTER (WHERE ${st} = 'cancelled')::int AS cancelled_calls,
+      count(*) FILTER (WHERE ${st} IN ('open_unallocated', 'assigned'))::int AS open_calls,
+      count(*) FILTER (WHERE ${st} = 'tech_solved')::int AS tech_solved_calls,
       count(*) FILTER (WHERE normalize_call_type(h.call_type) = normalize_call_type('DEPLOYMENT'))::int AS deployment_total,
       count(*) FILTER (
         WHERE normalize_call_type(h.call_type) = normalize_call_type('DEPLOYMENT')
-          AND h.status_bucket IN ('solved', 'tech_solved')
+          AND ${st} IN ('solved', 'tech_solved')
       )::int AS deployment_done,
       count(*) FILTER (WHERE normalize_call_type(h.call_type) = normalize_call_type('INSTALLATION CALL'))::int AS installation_total,
       count(*) FILTER (
         WHERE normalize_call_type(h.call_type) = normalize_call_type('INSTALLATION CALL')
-          AND h.status_bucket IN ('solved', 'tech_solved')
+          AND ${st} IN ('solved', 'tech_solved')
       )::int AS installation_done,
       COALESCE(MAX(h.branch_headcount), 0)::int AS headcount
     FROM calls_latest_hot h
@@ -240,7 +249,7 @@ export async function querySummaryDashboard(params: SummaryQueryParams): Promise
     ${HOT_OFFICE_JOINS_SQL}
     WHERE h.logged_at >= $2::timestamptz
       AND h.logged_at <= $3::timestamptz
-      AND h.status_bucket IN ('open_unallocated', 'assigned')
+      AND ${hotOpenAsOfSql('h', '$3')}
       ${agingOfficeFilter.clause}
       ${agingCallTypeFilter.clause}
       ${SUMMARY_EXCLUDE_PRACTICE_OFFICE_SQL}
@@ -303,6 +312,7 @@ export async function querySummaryDashboard(params: SummaryQueryParams): Promise
     ...accountOfficeFilter.values,
     ...viewCallType.values,
   ];
+  const accountSt = summaryStatus('$2');
 
   const accountRows = await prisma.$queryRawUnsafeBulk<
     Array<{
@@ -326,29 +336,29 @@ export async function querySummaryDashboard(params: SummaryQueryParams): Promise
       count(*) FILTER (WHERE ${viewCallTypePredicate})::int AS total_calls,
       count(*) FILTER (
         WHERE ${viewCallTypePredicate}
-          AND h.status_bucket IN ('solved', 'tech_solved')
+          AND ${accountSt} IN ('solved', 'tech_solved')
       )::int AS total_solved,
       count(*) FILTER (
         WHERE ${viewCallTypePredicate}
-          AND h.status_bucket = 'cancelled'
+          AND ${accountSt} = 'cancelled'
       )::int AS cancelled_calls,
       count(*) FILTER (
         WHERE ${viewCallTypePredicate}
-          AND h.status_bucket IN ('open_unallocated', 'assigned')
+          AND ${accountSt} IN ('open_unallocated', 'assigned')
       )::int AS open_calls,
       count(*) FILTER (
         WHERE ${viewCallTypePredicate}
-          AND h.status_bucket = 'tech_solved'
+          AND ${accountSt} = 'tech_solved'
       )::int AS total_tech_solved,
       count(*) FILTER (WHERE normalize_call_type(h.call_type) = normalize_call_type('DEPLOYMENT'))::int AS deployment_total,
       count(*) FILTER (
         WHERE normalize_call_type(h.call_type) = normalize_call_type('DEPLOYMENT')
-          AND h.status_bucket IN ('solved', 'tech_solved')
+          AND ${accountSt} IN ('solved', 'tech_solved')
       )::int AS deployment_done,
       count(*) FILTER (WHERE normalize_call_type(h.call_type) = normalize_call_type('INSTALLATION CALL'))::int AS installation_total,
       count(*) FILTER (
         WHERE normalize_call_type(h.call_type) = normalize_call_type('INSTALLATION CALL')
-          AND h.status_bucket IN ('solved', 'tech_solved')
+          AND ${accountSt} IN ('solved', 'tech_solved')
       )::int AS installation_done
     FROM calls_latest_hot h
     LEFT JOIN dim_offices d ON d.ncode = h.nofficeid
@@ -402,7 +412,7 @@ export async function querySummaryDashboard(params: SummaryQueryParams): Promise
     ${HOT_OFFICE_JOINS_SQL}
     WHERE h.logged_at >= $2::timestamptz
       AND h.logged_at <= $3::timestamptz
-      AND h.status_bucket IN ('open_unallocated', 'assigned')
+      AND ${hotOpenAsOfSql('h', '$3')}
       AND (${agingViewCallTypePredicate})
       ${accountAgingOfficeFilter.clause}
       ${SUMMARY_EXCLUDE_PRACTICE_OFFICE_SQL}
@@ -504,28 +514,29 @@ export type OpsKpis = OpsKpiRow & {
   callTypes: OpsCallTypeRow[];
 };
 
+const OPS_ST = summaryStatus('$2');
 const OPS_KPI_SELECT = `
   count(*)::int AS total_calls,
-  count(*) FILTER (WHERE h.status_bucket IN ('solved', 'tech_solved'))::int AS solved_calls,
-  count(*) FILTER (WHERE h.status_bucket = 'cancelled')::int AS cancelled_calls,
-  count(*) FILTER (WHERE h.status_bucket IN ('open_unallocated', 'assigned'))::int AS open_calls,
-  count(*) FILTER (WHERE h.status_bucket = 'open_unallocated')::int AS open_unallocated,
-  count(*) FILTER (WHERE h.status_bucket = 'assigned')::int AS assigned,
-  count(*) FILTER (WHERE h.status_bucket = 'tech_solved')::int AS tech_solved,
+  count(*) FILTER (WHERE ${OPS_ST} IN ('solved', 'tech_solved'))::int AS solved_calls,
+  count(*) FILTER (WHERE ${OPS_ST} = 'cancelled')::int AS cancelled_calls,
+  count(*) FILTER (WHERE ${OPS_ST} IN ('open_unallocated', 'assigned'))::int AS open_calls,
+  count(*) FILTER (WHERE ${OPS_ST} = 'open_unallocated')::int AS open_unallocated,
+  count(*) FILTER (WHERE ${OPS_ST} = 'assigned')::int AS assigned,
+  count(*) FILTER (WHERE ${OPS_ST} = 'tech_solved')::int AS tech_solved,
   count(*) FILTER (
-    WHERE h.status_bucket IN ('open_unallocated', 'assigned')
+    WHERE ${OPS_ST} IN ('open_unallocated', 'assigned')
       AND ($3::date - h.logged_at::date) <= 2
   )::int AS age_2,
   count(*) FILTER (
-    WHERE h.status_bucket IN ('open_unallocated', 'assigned')
+    WHERE ${OPS_ST} IN ('open_unallocated', 'assigned')
       AND ($3::date - h.logged_at::date) BETWEEN 3 AND 7
   )::int AS age_3,
   count(*) FILTER (
-    WHERE h.status_bucket IN ('open_unallocated', 'assigned')
+    WHERE ${OPS_ST} IN ('open_unallocated', 'assigned')
       AND ($3::date - h.logged_at::date) BETWEEN 8 AND 15
   )::int AS age_7,
   count(*) FILTER (
-    WHERE h.status_bucket IN ('open_unallocated', 'assigned')
+    WHERE ${OPS_ST} IN ('open_unallocated', 'assigned')
       AND ($3::date - h.logged_at::date) > 15
   )::int AS age_15
 `;
@@ -633,13 +644,13 @@ export async function queryOpsKpis(params: SummaryQueryParams): Promise<OpsKpis>
         COALESCE(NULLIF(upper(trim(h.call_type)), ''), 'UNKNOWN') AS call_type,
         count(*)::int AS total_calls,
         count(*) FILTER (
-          WHERE h.status_bucket IN ('open_unallocated', 'assigned')
+          WHERE ${OPS_ST} IN ('open_unallocated', 'assigned')
         )::int AS open_calls,
-        count(*) FILTER (WHERE h.status_bucket = 'open_unallocated')::int AS open_unallocated,
-        count(*) FILTER (WHERE h.status_bucket = 'assigned')::int AS assigned,
-        count(*) FILTER (WHERE h.status_bucket = 'solved')::int AS solved_only,
-        count(*) FILTER (WHERE h.status_bucket = 'tech_solved')::int AS tech_solved,
-        count(*) FILTER (WHERE h.status_bucket = 'cancelled')::int AS cancelled_calls
+        count(*) FILTER (WHERE ${OPS_ST} = 'open_unallocated')::int AS open_unallocated,
+        count(*) FILTER (WHERE ${OPS_ST} = 'assigned')::int AS assigned,
+        count(*) FILTER (WHERE ${OPS_ST} = 'solved')::int AS solved_only,
+        count(*) FILTER (WHERE ${OPS_ST} = 'tech_solved')::int AS tech_solved,
+        count(*) FILTER (WHERE ${OPS_ST} = 'cancelled')::int AS cancelled_calls
       ${fromWhere}
       GROUP BY 1
       ORDER BY total_calls DESC, call_type ASC

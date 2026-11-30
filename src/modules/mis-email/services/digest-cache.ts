@@ -9,14 +9,24 @@ import {
   buildDigestTraceableExportPayload,
   type BuildDigestTraceOptions,
 } from '@/modules/mis-email/services/fetch-digest-trace';
+import { nextIstMidnightMs, todayIst } from '@/lib/dates/local-date';
 
 const LOG_PREFIX = '[mis-email/timing]';
 
-const SUMMARY_TTL_MS = 10 * 60 * 1000;
+/** Live (open endDate=today) only — closed as-on freezes until next IST midnight. */
+const LIVE_TTL_MS = 10 * 60 * 1000;
 const summaryCache = new Map<string, { expiresAt: number; data: SummaryDashboard }>();
 const clientAccountCache = new Map<string, { expiresAt: number; data: AccountSummaryRow[] }>();
 const traceCache = new Map<string, { expiresAt: number; data: BdMisTraceableExportPayload }>();
 const traceInflight = new Map<string, Promise<BdMisTraceableExportPayload>>();
+
+/** Closed as-on (end < today IST) = one corpus for the whole day, matching midnight freeze. */
+export function digestCacheExpiresAt(dateRange: DigestDateRange, now = Date.now()): number {
+  if (dateRange.endDate < todayIst()) {
+    return nextIstMidnightMs(new Date(now));
+  }
+  return now + LIVE_TTL_MS;
+}
 
 function summaryCacheKey(scope: UserDigestScope, dateRange: DigestDateRange): string {
   return JSON.stringify({
@@ -69,7 +79,7 @@ export async function fetchDigestSummaryDataCached(
   console.log(
     `${LOG_PREFIX} summary cache MISS ${dateRange.startDate}→${dateRange.endDate} · query ${Date.now() - started}ms · branches=${data.branchSummary.length} accounts=${data.accountSummary.length}`
   );
-  summaryCache.set(key, { expiresAt: Date.now() + SUMMARY_TTL_MS, data });
+  summaryCache.set(key, { expiresAt: digestCacheExpiresAt(dateRange), data });
   return data;
 }
 
@@ -94,11 +104,11 @@ export async function fetchDigestClientAccountSummaryCached(
   console.log(
     `${LOG_PREFIX} client accounts cache MISS ${dateRange.startDate}→${dateRange.endDate} · query ${Date.now() - started}ms · accounts=${data.length}`
   );
-  clientAccountCache.set(key, { expiresAt: Date.now() + SUMMARY_TTL_MS, data });
+  clientAccountCache.set(key, { expiresAt: digestCacheExpiresAt(dateRange), data });
   return data;
 }
 
-/** Shared YTD call corpus for body + Excel — TTL cache + in-flight dedupe (parallel previews). */
+/** Shared YTD call corpus for body + Excel — day-freeze when as-on is closed + in-flight dedupe. */
 export async function buildDigestTraceableExportPayloadCached(
   scope: UserDigestScope,
   dateRange: DigestDateRange,
@@ -131,7 +141,7 @@ export async function buildDigestTraceableExportPayloadCached(
     options
   )
     .then((data) => {
-      traceCache.set(key, { expiresAt: Date.now() + SUMMARY_TTL_MS, data });
+      traceCache.set(key, { expiresAt: digestCacheExpiresAt(dateRange), data });
       return data;
     })
     .finally(() => {

@@ -25,6 +25,10 @@ import { PageShell } from '@/components/layout/PageShell';
 import { TableSkeleton } from '@/components/ui/DataTableLoading';
 import BranchTree from '@/components/shared/BranchTree';
 import {
+  collectDescendantIds,
+  idsForSelectAllMatching,
+} from '@/components/shared/branch-tree-helpers';
+import {
   AdminToolbar,
   AdminStatPill,
   AdminTableCard,
@@ -298,22 +302,6 @@ export default function AdminUsersPage() {
 
   
 
-  const toggleStatus = (status: string) => {
-    setFormData(prev => ({
-      ...prev,
-      visible_statuses: prev.visible_statuses.includes(status)
-        ? prev.visible_statuses.filter(s => s !== status)
-        : [...prev.visible_statuses, status]
-    }));
-  };
-
-  const STATUS_OPTIONS = [
-    'Open Unallocated',
-    'Assigned',
-    'Tech. Solve Call',
-    'Closed'
-  ];
-
   const filteredUsers = users.filter(u => 
     u.name?.toLowerCase().includes(search.toLowerCase()) || 
     u.email?.toLowerCase().includes(search.toLowerCase())
@@ -435,8 +423,33 @@ export default function AdminUsersPage() {
     setSort((p) => toggleSort(p, key, key === 'user' || key === 'role' ? 'asc' : 'desc'));
   };
 
+  const selectedBranchChips = useMemo(() => {
+    if (formData.office_ids.length === 0 || offices.length === 0) return [];
+    const byId = new Map(offices.map((o) => [String(o.ncode), o.vcompanyname]));
+    return formData.office_ids
+      .map((id) => ({ id: String(id), label: byId.get(String(id)) || String(id) }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [formData.office_ids, offices]);
+
+  const setOfficeIds = (ids: string[]) => {
+    setFormData((prev) => ({ ...prev, office_ids: ids.map(String) }));
+  };
+
+  const removeBranchSelection = (id: string) => {
+    const toRemove = new Set(collectDescendantIds(offices, id));
+    setOfficeIds(formData.office_ids.filter((i) => !toRemove.has(String(i))));
+  };
+
+  const selectMatchingBranches = () => {
+    const matching = idsForSelectAllMatching(offices, branchSearch);
+    setOfficeIds(Array.from(new Set([...formData.office_ids.map(String), ...matching])));
+  };
+
   const openUserModal = (user?: AdminUser) => {
     void ensureOfficesLoaded();
+    setBranchSearch('');
+    setShowOnlySelectedBranches(false);
+    setShowValidation(false);
     if (user) {
       setEditingUser(user);
       setFormData({
@@ -451,15 +464,10 @@ export default function AdminUsersPage() {
         mis_email_enabled: Boolean(user.mis_email_enabled),
       });
       setActiveTab('profile');
-      setShowOnlySelectedBranches(false);
-      setShowValidation(false);
     } else {
       setEditingUser(null);
       setFormData(emptyFormData());
-      setShowValidation(false);
-      setBranchSearch('');
       setActiveTab('profile');
-      setShowOnlySelectedBranches(false);
     }
     setShowAddModal(true);
   };
@@ -664,52 +672,64 @@ export default function AdminUsersPage() {
         <ModalPortal open={showAddModal}>
         <div className="fixed inset-0 z-[200] flex items-center justify-center p-4">
           <ModalBackdrop onClick={() => setShowAddModal(false)} />
-          <div className="relative z-[1] flex min-h-[520px] w-full max-w-3xl overflow-hidden rounded-xl border border-slate-200 bg-bg-canvas animate-in zoom-in-95 duration-200">
-            
+          <div className="relative z-[1] flex max-h-[min(580px,85vh)] w-full max-w-2xl overflow-hidden rounded-xl border border-slate-200 bg-bg-canvas shadow-xl animate-in zoom-in-95 duration-200">
             {/* Sidebar Navigation */}
-            <div className="w-56 bg-bg-soft border-r border-slate-200 flex flex-col">
-              <div className="p-5 border-b border-slate-200">
-                <h2 className="text-base font-medium text-slate-900">
+            <div className="w-40 flex-shrink-0 bg-bg-soft border-r border-slate-200 flex flex-col">
+              <div className="px-3 py-3 border-b border-slate-200">
+                <h2 className="text-[13px] font-medium text-slate-900">
                   {editingUser ? 'Edit User' : 'New User'}
                 </h2>
-                <p className="text-[11px] text-slate-500 mt-1">Configure account & access</p>
+                <p className="text-[10px] text-slate-500 mt-0.5 truncate">
+                  {editingUser?.email || 'Account & access'}
+                </p>
               </div>
-              
-              <nav className="flex-1 p-3 space-y-1">
+
+              <nav className="flex-1 p-2 space-y-0.5">
                 {([
-                  { id: 'profile', label: 'Profile Details', icon: Users },
-                  { id: 'access', label: 'Access Control', icon: Shield }
+                  { id: 'profile', label: 'Profile', icon: Users },
+                  { id: 'access', label: 'Access', icon: Shield },
                 ] as const).map((tab) => (
                   <button
                     key={tab.id}
-                    onClick={() => setActiveTab(tab.id)}
-                    className={`w-full flex items-center gap-3 px-3 py-2 rounded-md text-[13px] font-medium transition-colors ${ activeTab === tab.id ? 'bg-bg-canvas text-indigo-600 shadow-sm border border-slate-200' : 'text-slate-600 hover:bg-slate-100' }`}
+                    onClick={() => {
+                      setActiveTab(tab.id);
+                      if (tab.id === 'access') void ensureOfficesLoaded();
+                    }}
+                    className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-[12px] font-medium transition-colors ${
+                      activeTab === tab.id
+                        ? 'bg-bg-canvas text-indigo-600 shadow-sm border border-slate-200'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
                   >
-                    <tab.icon size={16} />
+                    <tab.icon size={14} />
                     {tab.label}
                   </button>
                 ))}
               </nav>
 
-              <div className="p-4 border-t border-slate-200 bg-bg-canvas/50 space-y-3">
+              <div className="px-3 py-2.5 border-t border-slate-200 bg-bg-canvas/50 space-y-2">
                 {!editingUser && (
                   <div>
-                    <div className="text-[10px] font-medium text-slate-500 mb-2">Required to create</div>
-                    <ul className="space-y-1.5">
+                    <div className="text-[9px] font-medium uppercase tracking-wide text-slate-400 mb-1">
+                      Required
+                    </div>
+                    <ul className="space-y-1">
                       {[
-                        { key: 'name', label: 'Full name', ok: !formErrors.name },
+                        { key: 'name', label: 'Name', ok: !formErrors.name },
                         { key: 'email', label: 'Email', ok: !formErrors.email },
-                        { key: 'password', label: 'Password (6+ chars)', ok: !formErrors.password },
-                        { key: 'role', label: 'System roles', ok: !formErrors.role_ids },
+                        { key: 'password', label: 'Password', ok: !formErrors.password },
+                        { key: 'role', label: 'Roles', ok: !formErrors.role_ids },
                       ].map((item) => (
                         <li
                           key={item.key}
-                          className={`flex items-center gap-2 text-[11px] ${item.ok ? 'text-emerald-600' : 'text-slate-500'}`}
+                          className={`flex items-center gap-1.5 text-[10px] ${
+                            item.ok ? 'text-emerald-600' : 'text-slate-500'
+                          }`}
                         >
                           {item.ok ? (
-                            <Check size={12} className="flex-shrink-0" />
+                            <Check size={10} className="flex-shrink-0" />
                           ) : (
-                            <span className="w-3 h-3 rounded-full border border-slate-300 flex-shrink-0" />
+                            <span className="w-2.5 h-2.5 rounded-full border border-slate-300 flex-shrink-0" />
                           )}
                           {item.label}
                         </li>
@@ -717,49 +737,40 @@ export default function AdminUsersPage() {
                     </ul>
                   </div>
                 )}
-                <div>
-                  <div className="text-[10px] font-medium text-slate-500 mb-2">Summary</div>
-                  <div className="space-y-2">
-                    <div className="flex justify-between text-[11px]">
-                      <span className="text-slate-500">Branches</span>
-                      <span className="font-medium text-slate-700">{formData.office_ids.length}</span>
-                    </div>
-                    <div className="flex justify-between text-[11px]">
-                      <span className="text-slate-500">Statuses</span>
-                      <span className="font-medium text-slate-700">{formData.visible_statuses.length}</span>
-                    </div>
-                  </div>
+                <div className="flex justify-between gap-2 text-[10px] text-slate-500">
+                  <span>Branches</span>
+                  <span className="font-medium text-slate-700 tabular-nums">
+                    {formData.office_ids.length === 0 ? 'All' : formData.office_ids.length}
+                  </span>
                 </div>
               </div>
             </div>
 
             {/* Main Content Area */}
-            <div className="flex-1 flex flex-col bg-bg-canvas">
-              {/* Content Header */}
-              <div className="h-14 px-6 border-b border-slate-100 flex items-center justify-between">
-                <span className="text-[13px] font-medium text-slate-700">
-                  {activeTab === 'profile' ? 'User Profile' : 'Permissions & Visibility'}
+            <div className="flex min-w-0 flex-1 flex-col bg-bg-canvas">
+              <div className="h-10 px-4 border-b border-slate-100 flex items-center justify-between">
+                <span className="text-[12px] font-medium text-slate-700">
+                  {activeTab === 'profile' ? 'Profile' : 'Access'}
                 </span>
-                <button 
+                <button
                   onClick={() => setShowAddModal(false)}
-                  className="p-2 hover:bg-slate-100 rounded-lg text-slate-400 transition-colors"
+                  className="p-1.5 hover:bg-slate-100 rounded-md text-slate-400 transition-colors"
                 >
-                  <X size={18} />
+                  <X size={16} />
                 </button>
               </div>
 
-              {/* Form Body */}
               <form
                 id="admin-user-form"
                 onSubmit={handleSubmit}
                 noValidate
-                className="flex-1 overflow-y-auto p-6 custom-scrollbar"
+                className="flex-1 overflow-y-auto p-4 custom-scrollbar"
               >
                 {activeTab === 'profile' ? (
-                  <div className="max-w-md space-y-5 animate-in fade-in duration-200">
-                    <div className="space-y-4">
-                      <div className="space-y-1.5">
-                        <label className="text-[12px] font-medium text-slate-700">
+                  <div className="space-y-3 animate-in fade-in duration-200">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="space-y-1 sm:col-span-2">
+                        <label className="text-[11px] font-medium text-slate-700">
                           Full Name <span className="text-rose-500">*</span>
                         </label>
                         <input
@@ -774,9 +785,9 @@ export default function AdminUsersPage() {
                         )}
                       </div>
 
-                      <div className="space-y-1.5">
-                        <label className="text-[12px] font-medium text-slate-700">
-                          Email Address {!editingUser && <span className="text-rose-500">*</span>}
+                      <div className={`space-y-1 ${editingUser ? 'sm:col-span-2' : ''}`}>
+                        <label className="text-[11px] font-medium text-slate-700">
+                          Email {!editingUser && <span className="text-rose-500">*</span>}
                         </label>
                         <input
                           required
@@ -793,8 +804,8 @@ export default function AdminUsersPage() {
                       </div>
 
                       {!editingUser && (
-                        <div className="space-y-1.5">
-                          <label className="text-[12px] font-medium text-slate-700">
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-medium text-slate-700">
                             Password <span className="text-rose-500">*</span>
                           </label>
                           <input
@@ -809,193 +820,225 @@ export default function AdminUsersPage() {
                           {showValidation && formErrors.password ? (
                             <p className="text-[11px] text-rose-600">{formErrors.password}</p>
                           ) : (
-                            <p className="text-[11px] text-slate-400">Minimum 6 characters</p>
+                            <p className="text-[10px] text-slate-400">Min 6 characters</p>
                           )}
                         </div>
                       )}
-
-                      <div className="space-y-1.5 pt-2">
-                        <label className="text-[12px] font-medium text-slate-700">
-                          System roles <span className="text-rose-500">*</span>
-                        </label>
-                        <p className="text-[11px] text-slate-400">
-                          Select one or more — permissions are combined.
-                        </p>
-                        <div
-                          className={`grid grid-cols-2 gap-2 rounded-lg p-0.5 ${
-                            showValidation && formErrors.role_ids ? 'ring-1 ring-rose-300' : ''
-                          }`}
-                        >
-                          {roles.map((role) => {
-                            const selected = formData.role_ids.map(String).includes(String(role.id));
-                            return (
-                              <button
-                                key={role.id}
-                                type="button"
-                                onClick={() => toggleFormRole(role)}
-                                className={`p-2.5 text-left border rounded-lg transition-all ${
-                                  selected
-                                    ? 'border-indigo-600 bg-indigo-50/50'
-                                    : 'border-slate-200 hover:border-slate-300'
-                                }`}
-                              >
-                                <div
-                                  className={`text-[12px] font-medium ${
-                                    selected ? 'text-indigo-600' : 'text-slate-700'
-                                  }`}
-                                >
-                                  {role.name}
-                                </div>
-                                <div className="text-[10px] text-slate-400 mt-0.5 truncate">
-                                  {role.description}
-                                </div>
-                              </button>
-                            );
-                          })}
-                        </div>
-                        {showValidation && formErrors.role_ids && (
-                          <p className="text-[11px] text-rose-600">{formErrors.role_ids}</p>
-                        )}
-                      </div>
-
-                      {editingUser ? (
-                        <div className="space-y-2 rounded-lg border border-slate-200 bg-bg-soft/50 p-4">
-                          <div className="flex items-start justify-between gap-3">
-                            <div>
-                              <p className="text-[12px] font-medium text-slate-800 flex items-center gap-1.5">
-                                <Mail size={14} className="text-slate-400" />
-                                Scheduled MIS digest
-                              </p>
-                              <p className="mt-1 text-[11px] text-slate-500 leading-relaxed">
-                                Opt this user into the scheduled digest (send time from their profile,
-                                seeded from org defaults on first enable). Profile → Email
-                                reports appears when their role has “MIS email reports” (Mail
-                                access). They also need MIS Summary / Register / Accounts to compose.
-                              </p>
-                            </div>
-                            <button
-                              type="button"
-                              disabled={!formRoleCanMisEmail}
-                              title={
-                                formRoleCanMisEmail
-                                  ? undefined
-                                  : 'Assign a role with “MIS email reports” plus MIS report access first'
-                              }
-                              onClick={() => {
-                                if (!formRoleCanMisEmail) return;
-                                setFormData((prev) => ({
-                                  ...prev,
-                                  mis_email_enabled: !prev.mis_email_enabled,
-                                }));
-                              }}
-                              className={`relative h-6 w-11 flex-shrink-0 rounded-full transition-colors ${
-                                !formRoleCanMisEmail
-                                  ? 'cursor-not-allowed bg-slate-200'
-                                  : formData.mis_email_enabled
-                                    ? 'bg-emerald-500'
-                                    : 'bg-slate-300'
-                              }`}
-                            >
-                              <span
-                                className={`absolute top-0.5 left-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${
-                                  formData.mis_email_enabled && formRoleCanMisEmail
-                                    ? 'translate-x-5'
-                                    : ''
-                                }`}
-                              />
-                            </button>
-                          </div>
-                          {!formRoleCanMisEmail ? (
-                            <p className="text-[10px] text-amber-700">
-                              Role needs capability “MIS email reports” plus at least one MIS report
-                              (or full MIS Reports page).
-                            </p>
-                          ) : null}
-                        </div>
-                      ) : null}
                     </div>
-                  </div>
-                ) : (
-                  <div className="space-y-6 animate-in fade-in duration-200">
-                    {/* Status Section */}
-                    <div className="space-y-3">
-                      <h4 className="text-[12px] font-medium text-slate-900 flex items-center gap-2">
-                        <Shield size={14} className="text-slate-400" />
-                        Visible Call Statuses
-                      </h4>
-                      <div className="flex flex-wrap gap-2">
-                        {STATUS_OPTIONS.map(status => {
-                          const isSelected = formData.visible_statuses.includes(status);
+
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-medium text-slate-700">
+                        System roles <span className="text-rose-500">*</span>
+                      </label>
+                      <div
+                        className={`flex flex-wrap gap-1.5 rounded-md ${
+                          showValidation && formErrors.role_ids ? 'ring-1 ring-rose-300 p-1' : ''
+                        }`}
+                      >
+                        {roles.map((role) => {
+                          const selected = formData.role_ids.map(String).includes(String(role.id));
                           return (
                             <button
-                              key={status} type="button" onClick={() => toggleStatus(status)}
-                              className={`px-3 py-1.5 rounded-md text-[12px] font-medium border transition-all ${ isSelected ? 'bg-indigo-600 border-indigo-600 text-white shadow-sm' : 'bg-bg-canvas border-slate-200 text-slate-600 hover:border-slate-300' }`}
+                              key={role.id}
+                              type="button"
+                              title={role.description || role.name}
+                              onClick={() => toggleFormRole(role)}
+                              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                                selected
+                                  ? 'border-indigo-500 bg-indigo-50 text-indigo-700'
+                                  : 'border-slate-200 text-slate-600 hover:border-slate-300'
+                              }`}
                             >
-                              {status}
+                              {selected ? <Check size={11} className="flex-shrink-0" /> : null}
+                              {role.name}
                             </button>
                           );
                         })}
                       </div>
+                      {showValidation && formErrors.role_ids && (
+                        <p className="text-[11px] text-rose-600">{formErrors.role_ids}</p>
+                      )}
                     </div>
 
-                    {/* Branches Section */}
-                    <div className="space-y-3">
-                      <div className="flex items-center justify-between">
-                        <h4 className="text-[12px] font-medium text-slate-900 flex items-center gap-2">
-                          <Building2 size={14} className="text-slate-400" />
-                          Branch Access
-                        </h4>
-                        <div className="flex items-center gap-2">
-                          <button 
+                    {editingUser ? (
+                      <div className="flex items-center justify-between gap-3 rounded-md border border-slate-200 bg-bg-soft/50 px-3 py-2">
+                        <div className="min-w-0">
+                          <p className="text-[11px] font-medium text-slate-800 flex items-center gap-1.5">
+                            <Mail size={12} className="text-slate-400 flex-shrink-0" />
+                            Scheduled MIS digest
+                          </p>
+                          <p className="mt-0.5 text-[10px] text-slate-500 truncate">
+                            {formRoleCanMisEmail
+                              ? 'Send time from profile; needs Mail access + MIS reports'
+                              : 'Needs Mail access + MIS report role first'}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!formRoleCanMisEmail}
+                          title={
+                            formRoleCanMisEmail
+                              ? undefined
+                              : 'Assign a role with “MIS email reports” plus MIS report access first'
+                          }
+                          onClick={() => {
+                            if (!formRoleCanMisEmail) return;
+                            setFormData((prev) => ({
+                              ...prev,
+                              mis_email_enabled: !prev.mis_email_enabled,
+                            }));
+                          }}
+                          className={`relative h-5 w-9 flex-shrink-0 rounded-full transition-colors ${
+                            !formRoleCanMisEmail
+                              ? 'cursor-not-allowed bg-slate-200'
+                              : formData.mis_email_enabled
+                                ? 'bg-emerald-500'
+                                : 'bg-slate-300'
+                          }`}
+                        >
+                          <span
+                            className={`absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${
+                              formData.mis_email_enabled && formRoleCanMisEmail
+                                ? 'translate-x-4'
+                                : ''
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : (
+                  <div className="space-y-2 animate-in fade-in duration-200">
+                    <div className="flex items-center justify-between gap-2">
+                      <h4 className="text-[11px] font-medium text-slate-900 flex items-center gap-1.5">
+                        <Building2 size={12} className="text-slate-400" />
+                        Branch access
+                      </h4>
+                      <span className="text-[10px] text-slate-400 tabular-nums">
+                        {formData.office_ids.length === 0
+                          ? 'All branches'
+                          : `${formData.office_ids.length} selected`}
+                      </span>
+                    </div>
+
+                    {formData.office_ids.length === 0 ? (
+                      <p className="text-[10px] text-emerald-700">
+                        Empty selection = all branches. Tick offices to restrict.
+                      </p>
+                    ) : (
+                      <p className="text-[10px] text-slate-500">
+                        Parent checks include children. Clear restores all-branch access.
+                      </p>
+                    )}
+
+                    {selectedBranchChips.length > 0 && (
+                      <div className="flex flex-wrap gap-1 max-h-16 overflow-y-auto custom-scrollbar">
+                        {selectedBranchChips.slice(0, 16).map((chip) => (
+                          <button
+                            key={chip.id}
                             type="button"
-                            onClick={() => setShowOnlySelectedBranches(!showOnlySelectedBranches)}
-                            className="text-[10px] font-medium px-2 py-1 bg-slate-100 text-slate-600 rounded hover:bg-slate-200 transition-colors"
+                            title={`Remove ${chip.label}`}
+                            onClick={() => removeBranchSelection(chip.id)}
+                            className="inline-flex items-center gap-1 rounded border border-slate-200 bg-bg-canvas px-1.5 py-0.5 text-[10px] text-slate-700 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 transition-colors"
                           >
-                            {showOnlySelectedBranches ? 'Show All' : `Show Selected (${formData.office_ids.length})`}
+                            <span className="max-w-[110px] truncate">{chip.label}</span>
+                            <X size={10} className="flex-shrink-0 opacity-60" />
+                          </button>
+                        ))}
+                        {selectedBranchChips.length > 16 && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 text-[10px] text-slate-400">
+                            +{selectedBranchChips.length - 16} more
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="border border-slate-200 rounded-lg overflow-hidden">
+                      <div className="p-1.5 bg-bg-soft border-b border-slate-200 space-y-1.5">
+                        <div className="relative">
+                          <Search
+                            className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-400"
+                            size={13}
+                          />
+                          <input
+                            placeholder="Search branches…"
+                            className="w-full h-7 bg-bg-canvas border border-slate-200 rounded pl-7 pr-7 text-[11px] focus:outline-none focus:border-indigo-500"
+                            value={branchSearch}
+                            onChange={(e) => setBranchSearch(e.target.value)}
+                          />
+                          {branchSearch ? (
+                            <button
+                              type="button"
+                              onClick={() => setBranchSearch('')}
+                              className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                              aria-label="Clear search"
+                            >
+                              <X size={12} />
+                            </button>
+                          ) : null}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={officesLoading || offices.length === 0}
+                            onClick={selectMatchingBranches}
+                            className="text-[10px] font-medium px-1.5 py-0.5 bg-bg-canvas border border-slate-200 text-slate-700 rounded hover:bg-slate-50 disabled:opacity-40 transition-colors"
+                          >
+                            {branchSearch.trim() ? 'Select matches' : 'Select all'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={formData.office_ids.length === 0}
+                            onClick={() => setOfficeIds([])}
+                            className="text-[10px] font-medium px-1.5 py-0.5 bg-bg-canvas border border-slate-200 text-slate-700 rounded hover:bg-slate-50 disabled:opacity-40 transition-colors"
+                          >
+                            Clear
+                          </button>
+                          <button
+                            type="button"
+                            disabled={formData.office_ids.length === 0}
+                            onClick={() => setShowOnlySelectedBranches((v) => !v)}
+                            className={`text-[10px] font-medium px-1.5 py-0.5 border rounded transition-colors disabled:opacity-40 ${
+                              showOnlySelectedBranches
+                                ? 'border-indigo-300 bg-indigo-50 text-indigo-700'
+                                : 'border-slate-200 bg-bg-canvas text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            {showOnlySelectedBranches
+                              ? 'Showing selected'
+                              : `Selected (${formData.office_ids.length})`}
                           </button>
                         </div>
                       </div>
-
-                      <p className="text-[10px] text-slate-500">
-                        Optional data scope per user. No branches selected means access to all
-                        branches. Select specific branches to limit which offices this user can see.
-                      </p>
-                      <div className="border border-slate-200 rounded-lg overflow-hidden">
-                        <div className="p-2 bg-bg-soft border-b border-slate-200">
-                          <div className="relative">
-                            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" size={14} />
-                            <input 
-                              placeholder="Filter branches..."
-                              className="w-full h-8 bg-bg-canvas border border-slate-200 rounded pl-8 pr-3 text-[12px] focus:outline-none focus:border-indigo-500"
-                              value={branchSearch}
-                              onChange={(e) => setBranchSearch(e.target.value)}
-                            />
-                          </div>
-                        </div>
-                        <div className="max-h-[250px] overflow-y-auto custom-scrollbar p-2">
+                      <div className="max-h-[320px] overflow-y-auto custom-scrollbar p-1.5">
+                        {officesLoading && offices.length === 0 ? (
+                          <p className="px-3 py-4 text-center text-[11px] text-slate-400">
+                            Loading branches…
+                          </p>
+                        ) : (
                           <BranchTree
                             offices={offices}
                             selectedIds={formData.office_ids}
-                            setSelectedIds={(ids) => setFormData({ ...formData, office_ids: ids })}
+                            setSelectedIds={setOfficeIds}
                             single={false}
                             search={branchSearch}
+                            onlySelected={showOnlySelectedBranches}
                           />
-                        </div>
+                        )}
                       </div>
                     </div>
                   </div>
                 )}
               </form>
 
-              {/* Action Footer */}
-              <div className="px-6 py-3 border-t border-slate-100 flex items-center justify-end gap-3 bg-bg-soft/50">
+              <div className="px-4 py-2.5 border-t border-slate-100 flex items-center justify-end gap-2 bg-bg-soft/50">
                 <button
                   type="button"
                   onClick={() => {
                     setShowAddModal(false);
                     setShowValidation(false);
                   }}
-                  className="px-4 h-9 text-slate-600 rounded-xl font-medium text-[13px] hover:bg-slate-100 transition-colors"
+                  className="px-3 h-8 text-slate-600 rounded-md font-medium text-[12px] hover:bg-slate-100 transition-colors"
                 >
                   Cancel
                 </button>
@@ -1008,9 +1051,9 @@ export default function AdminUsersPage() {
                       ? 'Fill in all required fields (see checklist on the left)'
                       : undefined
                   }
-                  className="px-6 h-9 bg-slate-950 text-white rounded-xl font-medium text-[13px] hover:bg-slate-800 transition-colors disabled:cursor-not-allowed disabled:opacity-45"
+                  className="px-4 h-8 bg-slate-950 text-white rounded-md font-medium text-[12px] hover:bg-slate-800 transition-colors disabled:cursor-not-allowed disabled:opacity-45"
                 >
-                  {editingUser ? 'Save Changes' : 'Create Account'}
+                  {editingUser ? 'Save' : 'Create'}
                 </button>
               </div>
             </div>

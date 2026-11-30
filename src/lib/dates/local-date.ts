@@ -36,6 +36,16 @@ export function istDayEndIso(ymd: string): string {
   return `${ymd}T23:59:59.999${REPORT_IST_OFFSET}`;
 }
 
+/** Epoch ms of the next Asia/Kolkata midnight after `now` (cache freeze through end of IST day). */
+export function nextIstMidnightMs(now = new Date()): number {
+  const [y, m, d] = formatLocalDate(now).split('-').map(Number);
+  const utcNoon = Date.UTC(y!, m! - 1, d!, 12, 0, 0);
+  const next = new Date(utcNoon);
+  next.setUTCDate(next.getUTCDate() + 1);
+  const nextYmd = next.toISOString().slice(0, 10);
+  return new Date(`${nextYmd}T00:00:00${REPORT_IST_OFFSET}`).getTime();
+}
+
 export function toDateString(value: Date | string): string {
   if (value instanceof Date) return formatLocalDate(value);
   return String(value);

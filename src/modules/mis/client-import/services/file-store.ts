@@ -8,7 +8,13 @@ export function resolveImportDir(env: NodeJS.ProcessEnv = process.env): string {
   if (env.VERCEL || env.AWS_LAMBDA_FUNCTION_NAME) {
     return path.join('/tmp', 'mis-client-import');
   }
-  return path.join(/*turbopackIgnore: true*/ process.cwd(), '.cache', 'mis-client-import');
+  // VPS release runs from …/current — uploads live on sibling shared/.
+  const cwd = /*turbopackIgnore: true*/ process.cwd();
+  const sharedSibling = path.join(cwd, '..', 'shared', 'mis-client-import');
+  if (cwd.replace(/\\/g, '/').endsWith('/current')) {
+    return sharedSibling;
+  }
+  return path.join(cwd, '.cache', 'mis-client-import');
 }
 
 function sanitizeFileName(fileName: string): string {

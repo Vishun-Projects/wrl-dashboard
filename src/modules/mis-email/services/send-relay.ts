@@ -15,6 +15,7 @@ export function isMisEmailRelayConfigured(): boolean {
 }
 
 const PREPARED_DIGEST_PATH = '/internal/mail/mis-digest-prepared';
+const PROFILE_SEND_PATH = '/internal/mail/mis-profile-send';
 
 type PreparedDigestEmailAttachment = {
   filename: string;
@@ -32,6 +33,31 @@ type PreparedDigestEmailPayload = {
   text: string;
   attachments: PreparedDigestEmailAttachment[];
 };
+
+/** Hand Profile compose+send to VPS (Year/Open Excel is too heavy for serverless after()). */
+export async function enqueueProfileMisEmailSendViaVpsRelay(payload: {
+  jobId: string;
+  userId: string;
+  preferences?: unknown;
+  sendTo?: string[];
+  sendCc?: string[];
+  displayName?: string;
+  introPreset?: string;
+}): Promise<void> {
+  const relaySecret = resolveVpsMailRelaySecret();
+  if (!relaySecret) {
+    throw new Error(
+      'VPS mail relay is not configured — set VPS_MAIL_RELAY_SECRET (uses api.wrl-fsm.cloud Postfix by default)'
+    );
+  }
+  await relayPostJson<{ ok?: boolean; accepted?: boolean; error?: string }>(
+    PROFILE_SEND_PATH,
+    payload,
+    relaySecret,
+    // Accept is fast; do not burn retries on a slow compose (compose is async on VPS).
+    { retries: 2, retryDelayMs: 300 }
+  );
+}
 
 /** Send a fully composed MIS digest via VPS Postfix (compose runs on the app server, not the relay). */
 export async function sendPreparedMisEmailViaVpsRelay(

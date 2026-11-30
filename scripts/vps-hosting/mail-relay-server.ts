@@ -47,6 +47,7 @@ const SAP_SEND_PATH = '/internal/mail/subcontractor-send';
 // Under /internal/mail* so existing Caddy handle reaches the relay (same as SAP paths).
 const CALLS_HOT_SYNC_PATH = '/internal/mail/sync/calls-hot';
 const MIS_DIGEST_STATUS_PATH = '/internal/mail/mis-digest-status';
+const MIS_PROFILE_SEND_PATH = '/internal/mail/mis-profile-send';
 const SECRET = process.env.VPS_MAIL_RELAY_SECRET?.trim() ?? '';
 
 const MAX_BODY_BYTES = Math.max(
@@ -314,6 +315,44 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (req.url === MIS_PROFILE_SEND_PATH) {
+      const body = (await readJson(req)) as {
+        jobId?: string;
+        userId?: string;
+        preferences?: unknown;
+        sendTo?: string[];
+        sendCc?: string[];
+        displayName?: string;
+        introPreset?: string;
+      };
+      if (!body.jobId?.trim() || !body.userId?.trim()) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'jobId and userId are required' }));
+        return;
+      }
+      // Accept immediately — Year/Open compose can exceed HTTP timeouts.
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, accepted: true, jobId: body.jobId.trim() }));
+      const { runProfileMisEmailSendJob } = await import(
+        '@/modules/mis-email/services/profile-send-runner'
+      );
+      const { parseMisEmailIntroPreset } = await import(
+        '@/modules/mis-email/services/email-template'
+      );
+      void runProfileMisEmailSendJob({
+        jobId: body.jobId.trim(),
+        userId: body.userId.trim(),
+        preferences: body.preferences as never,
+        sendTo: body.sendTo,
+        sendCc: body.sendCc,
+        displayName: body.displayName,
+        introPreset: parseMisEmailIntroPreset(body.introPreset) ?? undefined,
+      }).catch((err: unknown) => {
+        console.error('[mail-relay] mis-profile-send failed', err);
+      });
+      return;
+    }
+
     if (req.url !== RESET_PATH) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Not found' }));
@@ -358,6 +397,7 @@ server.listen(PORT, '127.0.0.1', () => {
   console.log(`[mail-relay]   max body ${MAX_BODY_BYTES} bytes, timeout ${REQUEST_TIMEOUT_MS}ms`);
   console.log(`[mail-relay]   ${RESET_PATH} (password reset)`);
   console.log(`[mail-relay]   ${MIS_DIGEST_PREPARED_PATH} (MIS digest — pre-built from app)`);
+  console.log(`[mail-relay]   ${MIS_PROFILE_SEND_PATH} (Profile MIS compose+send on VPS)`);
   console.log(`[mail-relay]   ${MIS_DIGEST_STATUS_PATH} (MIS digest running status)`);
   console.log(`[mail-relay]   ${MIGRATION_REPORT_PATH} (migration reports)`);
   console.log(`[mail-relay]   ${SAP_INBOX_SYNC_PATH} (subcontractor SAP inbox sync)`);

@@ -70,6 +70,13 @@ async function crmMonthCount(from: string, to: string): Promise<number> {
   return n(res.data?.[0]?.total);
 }
 
+export type MidnightCrmMonthGap = {
+  from: string;
+  to: string;
+  hot: number;
+  crm: number;
+};
+
 export type MidnightCrmVerifyResult = {
   ok: boolean;
   asOf: string;
@@ -77,6 +84,8 @@ export type MidnightCrmVerifyResult = {
   hotTotal: number;
   crmTotal: number;
   monthGaps: number;
+  /** Months where BREAKDOWN hot count ≠ CRM (for targeted fill). */
+  monthGapDetails: MidnightCrmMonthGap[];
   statusDeltas: number;
   sampleChecked: number;
   sampleMismatches: number;
@@ -147,6 +156,7 @@ export async function runMidnightCrmVerify(asOf: string): Promise<MidnightCrmVer
   const statusDeltas = statusRows.reduce((s, [h, c]) => s + Math.abs(h - c), 0);
 
   let monthGaps = 0;
+  const monthGapDetails: MidnightCrmMonthGap[] = [];
   for (const [from, to] of monthRanges(asOf)) {
     const h = await withAppClient(async (c) => {
       const r = await c.query<{ n: string }>(
@@ -159,7 +169,17 @@ export async function runMidnightCrmVerify(asOf: string): Promise<MidnightCrmVer
       return Number(r.rows[0]?.n ?? 0);
     });
     const c = await crmMonthCount(from, to);
-    if (h !== c) monthGaps += 1;
+    if (h !== c) {
+      monthGaps += 1;
+      monthGapDetails.push({ from, to, hot: h, crm: c });
+    }
+  }
+  if (monthGapDetails.length) {
+    console.log(
+      `[midnight-verify] month gap detail: ${monthGapDetails
+        .map((g) => `${g.from}..${g.to} hot=${g.hot} crm=${g.crm} Δ=${g.crm - g.hot}`)
+        .join('; ')}`
+    );
   }
 
   const sample = await runHotCrmMismatchSampleCheck({
@@ -185,6 +205,7 @@ export async function runMidnightCrmVerify(asOf: string): Promise<MidnightCrmVer
     hotTotal: hot.total,
     crmTotal,
     monthGaps,
+    monthGapDetails,
     statusDeltas,
     sampleChecked: sample.checked,
     sampleMismatches: sample.mismatches,

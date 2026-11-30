@@ -50,8 +50,13 @@ vi.mock('@/modules/mis-email/services/send-jobs', () => ({
   updateMisEmailSendJob: vi.fn(),
 }));
 
-vi.mock('@/modules/mis-email/services/compose-digest', () => ({
-  sendMisEmailComposeBatch: vi.fn(),
+vi.mock('@/modules/mis-email/services/send-relay', () => ({
+  isMisEmailRelayConfigured: () => false,
+  enqueueProfileMisEmailSendViaVpsRelay: vi.fn(),
+}));
+
+vi.mock('@/modules/mis-email/services/profile-send-runner', () => ({
+  runProfileMisEmailSendJob: vi.fn(),
 }));
 
 vi.mock('@/modules/mis-email/services/org-settings', () => ({

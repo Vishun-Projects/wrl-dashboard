@@ -9,7 +9,7 @@ import {
   importFileRetentionTooltip,
   isImportFilePastRetention,
 } from './file-retention';
-import { sweepImportFilesOlderThan } from './file-store';
+import { resolveImportDir, sweepImportFilesOlderThan } from './file-store';
 import {
   DEFAULT_IMPORT_FILE_RETENTION_DAYS,
   resolveImportFileRetentionDays,
@@ -79,6 +79,31 @@ describe('import file retention UI rules', () => {
   it('explains retention on unavailable label', () => {
     expect(IMPORT_FILE_UNAVAILABLE_LABEL).toBe('Unavailable');
     expect(importFileRetentionTooltip()).toBe('Kept for 7 days only');
+  });
+});
+
+describe('resolveImportDir', () => {
+  it('prefers MIS_CLIENT_IMPORT_DIR over cwd cache', () => {
+    expect(
+      resolveImportDir({
+        MIS_CLIENT_IMPORT_DIR: '/opt/wrl/shared/mis-client-import',
+      } as NodeJS.ProcessEnv)
+    ).toBe('/opt/wrl/shared/mis-client-import');
+  });
+
+  it('maps …/current cwd to sibling shared/mis-client-import', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'vps-release-'));
+    const current = path.join(root, 'current');
+    await mkdir(current, { recursive: true });
+    const prev = process.cwd();
+    try {
+      process.chdir(current);
+      expect(resolveImportDir({} as NodeJS.ProcessEnv).replace(/\\/g, '/')).toBe(
+        path.join(root, 'shared', 'mis-client-import').replace(/\\/g, '/')
+      );
+    } finally {
+      process.chdir(prev);
+    }
   });
 });
 

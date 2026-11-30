@@ -63,19 +63,19 @@ export const VPS_CRON_CATALOG: readonly VpsCronJobDef[] = [
   {
     id: 'nightly_ytd_calls_export',
     label: 'Midnight calls sync',
-    schedule: '00:00 IST daily — sync until 07:30, then SUCCESS or FAILED regional mail',
+    schedule: '00:00 IST daily — sync until 07:30, then SUCCESS/FAILED verify-marker mail',
     script: 'nightly-ytd-calls-export.sh',
   },
   {
     id: 'midnight_crm_delta_mail',
-    label: 'Midnight CRM delta mail fallback',
-    schedule: '07:30 IST — always SUCCESS or FAILED (even if sync still running)',
+    label: 'Midnight verify status mail fallback',
+    schedule: '07:30 IST — SUCCESS if verify marker OK, else FAILED (no Excel)',
     script: 'midnight-crm-delta-mail-fallback.sh',
   },
   {
     id: 'midnight_crm_delta_watchdog',
-    label: 'Midnight CRM delta watchdog',
-    schedule: '00:30 + 02:00 IST daily (mail if 00:15 report missing or failed)',
+    label: 'Midnight sync/verify watchdog',
+    schedule: '00:30 + 02:00 IST daily (mail if verify SUCCESS marker missing)',
     script: 'midnight-crm-delta-watchdog.sh',
   },
   {

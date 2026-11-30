@@ -101,7 +101,7 @@ export async function listSourceBatches(sourceCode: string): Promise<BatchMeta[]
              b.stored_file_path,
              (
                NULLIF(btrim(COALESCE(b.stored_file_path, '')), '') IS NOT NULL
-               OR (b.stored_file_blob IS NOT NULL AND octet_length(b.stored_file_blob) > 0)
+               OR b.stored_file_blob IS NOT NULL
              ) AS file_retained,
              COALESCE(b.active_row_count, 0) AS active_row_count,
              COALESCE(b.new_row_count, 0) AS new_row_count
@@ -269,7 +269,7 @@ export async function listAllSourcesWithBatches(): Promise<SourceWithBatches[]> 
              b.stored_file_path,
              (
                NULLIF(btrim(COALESCE(b.stored_file_path, '')), '') IS NOT NULL
-               OR (b.stored_file_blob IS NOT NULL AND octet_length(b.stored_file_blob) > 0)
+               OR b.stored_file_blob IS NOT NULL
              ) AS file_retained,
              COALESCE(b.active_row_count, 0) AS active_row_count,
              COALESCE(b.new_row_count, 0) AS new_row_count

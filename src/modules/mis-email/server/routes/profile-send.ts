@@ -4,12 +4,16 @@ import { createClient } from '@/lib/supabase/server';
 import { requireRequestUser } from '@/lib/auth/server-user';
 import { hasMisEmailSendAccess } from '@/lib/auth/rbac-catalog';
 import { loadDigestRecipientById } from '@/modules/mis-email/services/recipients';
-import { sendMisEmailComposeBatch } from '@/modules/mis-email/services/compose-digest';
 import { parseMisEmailIntroPreset } from '@/modules/mis-email/services/email-template';
 import {
   createMisEmailSendJob,
   updateMisEmailSendJob,
 } from '@/modules/mis-email/services/send-jobs';
+import { runProfileMisEmailSendJob } from '@/modules/mis-email/services/profile-send-runner';
+import {
+  enqueueProfileMisEmailSendViaVpsRelay,
+  isMisEmailRelayConfigured,
+} from '@/modules/mis-email/services/send-relay';
 import { assertSameOriginMutation } from '@/lib/api/same-origin';
 import { safeErrorMessage } from '@/lib/api/safe-error';
 import {
@@ -167,35 +171,27 @@ export async function POST(request: Request) {
         message: 'Building reports and sending email…',
       });
 
+      const payload = {
+        jobId: job.id,
+        userId: user.id,
+        preferences: validated.merged,
+        sendTo: body.sendTo,
+        sendCc: body.sendCc,
+        displayName: recipient.name,
+        introPreset: introPreset ?? undefined,
+      };
+
       try {
-        const results = await sendMisEmailComposeBatch(recipient, {
-          preferences: validated.merged,
-          sendTo: body.sendTo,
-          sendCc: body.sendCc,
-          displayName: recipient.name,
-          introPreset: introPreset ?? undefined,
-        });
+        // Year + Open Excel dies under serverless after(); VPS composes and updates the job.
+        if (isMisEmailRelayConfigured()) {
+          await enqueueProfileMisEmailSendViaVpsRelay(payload);
+          console.log(
+            `[mis-email/send] job ${job.id} accepted by VPS relay · dateRange=${validated.merged.dateRange ?? 'month_to_date'}`
+          );
+          return;
+        }
 
-        const durationMs = Date.now() - jobStarted;
-        const timing = results[0]?.timing;
-        const sent = results.map(({ timing: _timing, ...rest }) => {
-          void _timing;
-          return rest;
-        });
-        const summary = sent.map((item) => item.sentTo).join(', ');
-
-        console.log(
-          `[mis-email/send] job ${job.id} completed in ${durationMs}ms · recipients=${results.length} · dateRange=${validated.merged.dateRange ?? 'month_to_date'}`
-        );
-
-        await updateMisEmailSendJob(job.id, {
-          status: 'succeeded',
-          message: `Sent to ${summary}`,
-          sent,
-          durationMs,
-          timing,
-        });
-
+        await runProfileMisEmailSendJob(payload);
         await logAction({
           request,
           action: 'profile.mis_email.send',
@@ -203,11 +199,12 @@ export async function POST(request: Request) {
           result: 'completed',
           statusCode: 200,
           target: { type: 'mis_email_send_job', id: job.id },
-          summary: `Sent MIS email digest to ${summary}`,
-          metadata: { durationMs, recipientCount: results.length },
+          summary: 'Sent MIS email digest (local)',
+          metadata: { durationMs: Date.now() - jobStarted },
         });
       } catch (sendErr: unknown) {
         console.error(`[mis-email/send] job ${job.id}`, sendErr);
+        // Local runner already marks failed; relay accept failure must too.
         await updateMisEmailSendJob(job.id, {
           status: 'failed',
           message: toUserFacingError(sendErr) || 'Failed to send MIS email',

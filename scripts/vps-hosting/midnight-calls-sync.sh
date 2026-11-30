@@ -184,7 +184,11 @@ fi
 run_step backfill-wco npm run sync-worker:backfill-wco -- --from "${WCO_FROM}" --to "${AS_OF}" \
   || echo "WARN: WCO backfill failed (non-fatal)"
 
-run_step fill-hot-gaps npm run sync-worker:fill-hot-gaps -- --from "${CATCHUP_FROM}" --to "${AS_OF}" \
+# Default = rolling catch-up window. Repair may set MIDNIGHT_REPAIR_FILL_FROM=YYYY-01-01
+# when verify finds monthGaps outside the last-N-days window.
+FILL_FROM="${MIDNIGHT_REPAIR_FILL_FROM:-$CATCHUP_FROM}"
+echo "→ fill-hot-gaps window ${FILL_FROM} .. ${AS_OF} (SYNC_HOT_GAP_MIN=${SYNC_HOT_GAP_MIN:-20})"
+run_step fill-hot-gaps npm run sync-worker:fill-hot-gaps -- --from "${FILL_FROM}" --to "${AS_OF}" \
   || echo "WARN: fill-hot-gaps failed (non-fatal)"
 
 run_step athena-reconcile npm run sync-worker:athena-reconcile \

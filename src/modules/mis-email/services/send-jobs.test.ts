@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createMisEmailSendJob,
+  failStaleMisEmailSendJobs,
   getMisEmailSendJob,
   resetMisEmailSendJobsForTests,
   updateMisEmailSendJob,
@@ -42,5 +43,23 @@ describe('mis-email send jobs', () => {
   it('does not expose jobs to other users', async () => {
     const job = await createMisEmailSendJob('user-3');
     expect(await getMisEmailSendJob(job.id, 'other-user')).toBeNull();
+  });
+
+  it('fails stale running jobs so a new send can start', async () => {
+    const job = await createMisEmailSendJob('user-4');
+    await updateMisEmailSendJob(job.id, { status: 'running', message: 'Building…' });
+    // Backdate updatedAt past stale window (memory jobs).
+    const loaded = await getMisEmailSendJob(job.id, 'user-4');
+    expect(loaded?.status).toBe('running');
+    Object.assign(loaded as object, { updatedAt: Date.now() - 13 * 60 * 1000 });
+
+    const n = await failStaleMisEmailSendJobs(12 * 60 * 1000);
+    expect(n).toBeGreaterThanOrEqual(1);
+    const after = await getMisEmailSendJob(job.id, 'user-4');
+    expect(after?.status).toBe('failed');
+
+    const next = await createMisEmailSendJob('user-4');
+    expect(next.id).not.toBe(job.id);
+    expect(next.status).toBe('queued');
   });
 });

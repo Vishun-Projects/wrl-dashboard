@@ -24,13 +24,13 @@ load_env() {
   return 0
 }
 
-BASE_ROOT="${INSTALL_ROOT%/current}"
-if [[ -d "${INSTALL_ROOT}/shared" ]]; then
-  BASE_ROOT="${INSTALL_ROOT}"
-elif [[ -d "${INSTALL_ROOT}/../shared" ]]; then
-  BASE_ROOT="$(cd "${INSTALL_ROOT}/.." && pwd)"
-elif [[ -d "${INSTALL_ROOT}/../../shared" ]]; then
-  BASE_ROOT="$(cd "${INSTALL_ROOT}/../.." && pwd)"
+# App root = …/fast-close-app. Do NOT cd through current→releases symlink (.. lands on /opt/wrl/database).
+if [[ "$(basename "$INSTALL_ROOT")" == "current" ]]; then
+  BASE_ROOT="$(dirname "$INSTALL_ROOT")"
+elif [[ "$INSTALL_ROOT" == */releases/* ]]; then
+  BASE_ROOT="$(dirname "$(dirname "$INSTALL_ROOT")")"
+else
+  BASE_ROOT="$INSTALL_ROOT"
 fi
 load_env "${INSTALL_ROOT}/.env.mis-upload" \
   || load_env "${BASE_ROOT}/.env.mis-upload" \
@@ -38,12 +38,15 @@ load_env "${INSTALL_ROOT}/.env.mis-upload" \
   || load_env "${BASE_ROOT}/shared/.env.mis-email" \
   || true
 
-if [[ -z "${MIS_CLIENT_IMPORT_DIR:-}" ]]; then
-  if [[ -d "${BASE_ROOT}/shared" ]]; then
-    export MIS_CLIENT_IMPORT_DIR="${BASE_ROOT}/shared/mis-client-import"
-  fi
+# Always prefer shared/ uploads (cron used to sweep empty current/.cache and delete 0).
+if [[ -d "${BASE_ROOT}/shared/mis-client-import" || -d "${BASE_ROOT}/shared" ]]; then
+  export MIS_CLIENT_IMPORT_DIR="${BASE_ROOT}/shared/mis-client-import"
+else
+  export MIS_CLIENT_IMPORT_DIR="${MIS_CLIENT_IMPORT_DIR:-${INSTALL_ROOT}/.cache/mis-client-import}"
 fi
-mkdir -p "${MIS_CLIENT_IMPORT_DIR:-${INSTALL_ROOT}/.cache/mis-client-import}"
+mkdir -p "${MIS_CLIENT_IMPORT_DIR}"
+echo "BASE_ROOT=${BASE_ROOT}"
+echo "MIS_CLIENT_IMPORT_DIR=${MIS_CLIENT_IMPORT_DIR}"
 
 vps_cron_gate_allow mis_client_purge || exit 0
 

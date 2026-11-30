@@ -160,18 +160,79 @@ run_sync_with_deadline() {
   return $?
 }
 
+VERIFY_RESULT_JSON="${INSTALL_ROOT}/shared/logs/midnight-crm-verify-last-${AS_OF}.json"
+YEAR_START="${AS_OF:0:4}-01-01"
+repair_round=0
+last_verify_sig=""
+
+# Targeted fill for months verify flagged (small Δ like −7 is invisible to default MIN_GAP=20).
+fill_verify_gap_months() {
+  if [[ ! -f "$VERIFY_RESULT_JSON" ]]; then
+    echo "→ no verify result JSON — YTD missing-TRN fill ${YEAR_START}..${AS_OF}"
+    SYNC_HOT_GAP_MIN=1 npm run sync-worker:fill-hot-gaps -- --from "${YEAR_START}" --to "${AS_OF}" --skip-short-days \
+      || echo "WARN: YTD fill-hot-gaps failed (non-fatal)"
+    return 0
+  fi
+  local pairs
+  pairs="$(python3 - "$VERIFY_RESULT_JSON" <<'PY' 2>/dev/null || true
+import json, sys
+p = sys.argv[1]
+try:
+    d = json.load(open(p))
+except Exception:
+    raise SystemExit(0)
+for g in d.get("monthGapDetails") or []:
+    print(f"{g.get('from','')}|{g.get('to','')}")
+PY
+)"
+  if [[ -z "$pairs" ]]; then
+    echo "→ verify JSON has no monthGapDetails — YTD missing-TRN fill ${YEAR_START}..${AS_OF}"
+    SYNC_HOT_GAP_MIN=1 npm run sync-worker:fill-hot-gaps -- --from "${YEAR_START}" --to "${AS_OF}" --skip-short-days \
+      || echo "WARN: YTD fill-hot-gaps failed (non-fatal)"
+    return 0
+  fi
+  while IFS='|' read -r from to; do
+    [[ -z "$from" || -z "$to" ]] && continue
+    echo "→ fill gap month ${from}..${to} (SYNC_HOT_GAP_MIN=1)"
+    SYNC_HOT_GAP_MIN=1 npm run sync-worker:fill-hot-gaps -- --from "${from}" --to "${to}" \
+      || echo "WARN: fill-hot-gaps ${from}..${to} failed (non-fatal)"
+  done <<< "$pairs"
+}
+
 midnight_repair() {
-  echo "=== midnight repair — re-run catch-up + open-cancel reconcile after verify mismatch ==="
+  repair_round=$((repair_round + 1))
+  echo "=== midnight repair round ${repair_round} — catch-up + gap fill after verify mismatch ==="
   if [[ -f "$STATE_FILE" ]]; then
     grep -vE '^done:(editedon-catchup|fill-hot-gaps|reconcile-open-cancel)$' "$STATE_FILE" >"${STATE_FILE}.tmp" || true
     mv "${STATE_FILE}.tmp" "$STATE_FILE"
   fi
-  # Repair also respects deadline (same kill-on-overrun).
+
+  # Round 1+: last-7d repair cannot fix earlier-month gaps. Fill the flagged month(s)
+  # (or YTD missing TRNs) with MIN_GAP=1 so a −7 shortfall is not ignored.
+  fill_verify_gap_months
+
+  # Also re-run rolling catch-up; expand fill window to year-start so checkpointed
+  # fill-hot-gaps step covers earlier months if gap JSON was empty.
+  export MIDNIGHT_REPAIR_FILL_FROM="${YEAR_START}"
+  export SYNC_HOT_GAP_MIN=1
   run_sync_with_deadline || true
+  unset MIDNIGHT_REPAIR_FILL_FROM
 }
 
 run_verify() {
   MIDNIGHT_SYNC_AS_OF="${AS_OF}" npm run sync-worker:midnight-crm-verify -- --as-of "${AS_OF}"
+}
+
+verify_signature() {
+  if [[ ! -f "$VERIFY_RESULT_JSON" ]]; then
+    echo ""
+    return 0
+  fi
+  python3 - "$VERIFY_RESULT_JSON" <<'PY' 2>/dev/null || true
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(f"{d.get('hotTotal')}:{d.get('crmTotal')}:{d.get('monthGaps')}:{d.get('sampleMismatches')}")
+PY
 }
 
 attempt=1
@@ -210,10 +271,22 @@ while [[ "$consecutive" -lt "$VERIFY_PASSES" ]]; do
     consecutive=0
     echo "=== verify FAIL — repair and retry (need ${VERIFY_PASSES} consecutive passes) ===" >&2
     if past_deadline; then
-      FAIL_REASON="verify failed past ${DEADLINE_HOUR}:$(printf '%02d' "$DEADLINE_MIN") IST deadline — regional midnight mail blocked"
+      FAIL_REASON="verify failed past ${DEADLINE_HOUR}:$(printf '%02d' "$DEADLINE_MIN") IST deadline — verify status FAILED"
       echo "FATAL: ${FAIL_REASON}" >&2
       exit 1
     fi
+    sig="$(verify_signature)"
+    if [[ -n "$sig" && "$sig" == "$last_verify_sig" && "$repair_round" -ge 2 ]]; then
+      # Same hot/crm/monthGaps after two repair rounds — stop burning CPU until deadline.
+      echo "=== verify unchanged (${sig}) after ${repair_round} repairs — idle until deadline (no more catch-up loops) ===" >&2
+      while ! past_deadline; do
+        sleep 300
+      done
+      FAIL_REASON="verify stuck at ${sig} through ${DEADLINE_HOUR}:$(printf '%02d' "$DEADLINE_MIN") IST — MIS blocked until gap filled"
+      echo "FATAL: ${FAIL_REASON}" >&2
+      exit 1
+    fi
+    last_verify_sig="$sig"
     midnight_repair
     sleep 120
   fi
@@ -235,7 +308,7 @@ echo "=== midnight-crm-delta mail $(TZ=Asia/Kolkata date -Iseconds) AS_OF=${AS_O
 if bash "${SCRIPT_DIR}/midnight-crm-delta-mail.sh"; then
   echo "=== midnight-crm-delta complete ==="
 else
-  FAIL_REASON="verify OK but WRL Midnight MIS Regional mail send failed"
+  FAIL_REASON="verify OK but midnight verify SUCCESS mail send failed"
   echo "FATAL: ${FAIL_REASON}" >&2
   exit 1
 fi

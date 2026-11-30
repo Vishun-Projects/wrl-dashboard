@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
-# 07:30 IST hard guarantee — SUCCESS if verify OK, FAILED otherwise.
-#
-# If the 00:00 job is still alive AFTER verify OK, it is in wait_until_mail_time
-# and will send SUCCESS itself — do NOT start a second workbook (OOM exit 137).
-# Only mail-while-primary-running when verify is missing (stuck sync).
+# 07:30 IST hard guarantee — SUCCESS if verify marker OK, FAILED otherwise.
+# Status mail only (no Excel workbook).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,6 +14,8 @@ if TZ=Asia/Kolkata date -d yesterday +%Y-%m-%d >/dev/null 2>&1; then
 else
   AS_OF="$(TZ=Asia/Kolkata date -v-1d +%Y-%m-%d)"
 fi
+export AS_OF
+export MIDNIGHT_SYNC_AS_OF="$AS_OF"
 
 MARKER="${INSTALL_ROOT}/shared/logs/midnight-crm-delta-mailed-${TODAY}"
 FAIL_MARKER="${INSTALL_ROOT}/shared/logs/midnight-regional-fail-mailed-${AS_OF}"

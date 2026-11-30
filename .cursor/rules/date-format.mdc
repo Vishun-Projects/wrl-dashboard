@@ -1,0 +1,12 @@
+---
+description: Display and export dates as dd.mm.yyyy
+alwaysApply: true
+---
+
+# Date format
+
+Always use **dd.mm.yyyy** for human-facing dates (UI labels, exports, emails, logs shown to users, chat answers, examples).
+
+- Prefer existing helpers (`@/lib/dates/*`, `formatExportDate`, register export formatters) over ad-hoc formatting.
+- Do not invent a fourth parser/formatter in a feature module.
+- ISO `yyyy-mm-dd` is fine only for machine/API/SQL boundaries, not for display.

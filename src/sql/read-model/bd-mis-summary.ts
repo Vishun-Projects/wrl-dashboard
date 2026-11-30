@@ -15,11 +15,22 @@ import {
   HOT_RESOLVED_REGION_SQL,
 } from '@/sql/read-model/hot-region';
 import { AGING_BUCKET_SQL, openCallsFromAging } from '@/lib/aging/buckets';
+import {
+  hotOpenAsOfSql,
+  hotStatusBucketAsOfSql,
+} from '@/sql/read-model/hot-status-as-of';
 
 const BREAKDOWN = 'BREAKDOWN';
 
+/** Status as of period-end param (midnight freeze / as-on, not live CRM drift). */
+function bdMisStatus(periodEndParam: string): string {
+  return `(${hotStatusBucketAsOfSql('h', periodEndParam)})`;
+}
+
 /** BD MIS Excel Main union: total_calls exclude cancelled; cancelled_calls counted separately. */
-const BD_MIS_NON_CANCELLED = `h.status_bucket != 'cancelled'`;
+function bdMisNonCancelled(periodEndParam: string): string {
+  return `${bdMisStatus(periodEndParam)} != 'cancelled'`;
+}
 
 /** Register export / live CRM zone (blank h.region → office zone). */
 const BD_MIS_REGION_SQL = HOT_RESOLVED_REGION_SQL;
@@ -107,6 +118,8 @@ export async function queryBdMisCrmSummary(params: SummaryQueryParams): Promise<
   const officeFilter = buildOfficeFilter(params, 'h', 3);
   const callTypeFilter = buildCallTypeFilter(params, 'h', officeFilter.nextIdx);
   const values = [periodStart, periodEnd, ...officeFilter.values, ...callTypeFilter.values];
+  const st = bdMisStatus('$2');
+  const nonCancel = bdMisNonCancelled('$2');
 
   const branchRows = await prisma.$queryRawUnsafe<
     Array<{
@@ -132,26 +145,26 @@ export async function queryBdMisCrmSummary(params: SummaryQueryParams): Promise<
       d.nunder AS parent_id,
       COALESCE(d.vcompanyname, h.branch_name, 'UNKNOWN') AS branch,
       ${BD_MIS_REGION_SQL} AS region,
-      count(*) FILTER (WHERE ${BD_MIS_NON_CANCELLED})::int AS total_calls,
-      count(*) FILTER (WHERE h.status_bucket IN ('solved', 'tech_solved'))::int AS solved_calls,
-      count(*) FILTER (WHERE h.status_bucket = 'cancelled')::int AS cancelled_calls,
-      count(*) FILTER (WHERE h.status_bucket IN ('open_unallocated', 'assigned'))::int AS open_calls,
-      count(*) FILTER (WHERE h.status_bucket = 'tech_solved')::int AS tech_solved_calls,
+      count(*) FILTER (WHERE ${nonCancel})::int AS total_calls,
+      count(*) FILTER (WHERE ${st} IN ('solved', 'tech_solved'))::int AS solved_calls,
+      count(*) FILTER (WHERE ${st} = 'cancelled')::int AS cancelled_calls,
+      count(*) FILTER (WHERE ${st} IN ('open_unallocated', 'assigned'))::int AS open_calls,
+      count(*) FILTER (WHERE ${st} = 'tech_solved')::int AS tech_solved_calls,
       count(*) FILTER (
         WHERE normalize_call_type(h.call_type) = normalize_call_type('DEPLOYMENT')
-          AND ${BD_MIS_NON_CANCELLED}
+          AND ${nonCancel}
       )::int AS deployment_total,
       count(*) FILTER (
         WHERE normalize_call_type(h.call_type) = normalize_call_type('DEPLOYMENT')
-          AND h.status_bucket IN ('solved', 'tech_solved')
+          AND ${st} IN ('solved', 'tech_solved')
       )::int AS deployment_done,
       count(*) FILTER (
         WHERE normalize_call_type(h.call_type) = normalize_call_type('INSTALLATION CALL')
-          AND ${BD_MIS_NON_CANCELLED}
+          AND ${nonCancel}
       )::int AS installation_total,
       count(*) FILTER (
         WHERE normalize_call_type(h.call_type) = normalize_call_type('INSTALLATION CALL')
-          AND h.status_bucket IN ('solved', 'tech_solved')
+          AND ${st} IN ('solved', 'tech_solved')
       )::int AS installation_done,
       COALESCE(MAX(h.branch_headcount), 0)::int AS headcount
     FROM calls_latest_hot h
@@ -200,7 +213,7 @@ export async function queryBdMisCrmSummary(params: SummaryQueryParams): Promise<
     LEFT JOIN dim_offices d ON d.ncode = h.nofficeid
     WHERE h.logged_at >= $2::timestamptz
       AND h.logged_at <= $3::timestamptz
-      AND h.status_bucket IN ('open_unallocated', 'assigned')
+      AND ${hotOpenAsOfSql('h', '$3')}
       ${agingOfficeFilter.clause}
       ${agingCallTypeFilter.clause}
       ${SUMMARY_EXCLUDE_PRACTICE_OFFICE_SQL}
@@ -256,6 +269,8 @@ export async function queryBdMisCrmSummary(params: SummaryQueryParams): Promise<
 
   const accountOfficeFilter = buildOfficeFilter(params, 'h', 4);
   const accountValues = [periodStart, periodEnd, BREAKDOWN, ...accountOfficeFilter.values];
+  const accountSt = bdMisStatus('$2');
+  const accountNonCancel = bdMisNonCancelled('$2');
 
   const accountRows = await prisma.$queryRawUnsafe<
     Array<{
@@ -278,39 +293,39 @@ export async function queryBdMisCrmSummary(params: SummaryQueryParams): Promise<
       h.account,
       count(*) FILTER (
         WHERE normalize_call_type(h.call_type) = normalize_call_type($3)
-          AND ${BD_MIS_NON_CANCELLED}
+          AND ${accountNonCancel}
       )::int AS total_calls,
       count(*) FILTER (
         WHERE normalize_call_type(h.call_type) = normalize_call_type($3)
-          AND h.status_bucket IN ('solved', 'tech_solved')
+          AND ${accountSt} IN ('solved', 'tech_solved')
       )::int AS total_solved,
       count(*) FILTER (
         WHERE normalize_call_type(h.call_type) = normalize_call_type($3)
-          AND h.status_bucket = 'cancelled'
+          AND ${accountSt} = 'cancelled'
       )::int AS cancelled_calls,
       count(*) FILTER (
         WHERE normalize_call_type(h.call_type) = normalize_call_type($3)
-          AND h.status_bucket IN ('open_unallocated', 'assigned')
+          AND ${accountSt} IN ('open_unallocated', 'assigned')
       )::int AS open_calls,
       count(*) FILTER (
         WHERE normalize_call_type(h.call_type) = normalize_call_type($3)
-          AND h.status_bucket = 'tech_solved'
+          AND ${accountSt} = 'tech_solved'
       )::int AS total_tech_solved,
       count(*) FILTER (
         WHERE normalize_call_type(h.call_type) = normalize_call_type('DEPLOYMENT')
-          AND ${BD_MIS_NON_CANCELLED}
+          AND ${accountNonCancel}
       )::int AS deployment_total,
       count(*) FILTER (
         WHERE normalize_call_type(h.call_type) = normalize_call_type('DEPLOYMENT')
-          AND h.status_bucket IN ('solved', 'tech_solved')
+          AND ${accountSt} IN ('solved', 'tech_solved')
       )::int AS deployment_done,
       count(*) FILTER (
         WHERE normalize_call_type(h.call_type) = normalize_call_type('INSTALLATION CALL')
-          AND ${BD_MIS_NON_CANCELLED}
+          AND ${accountNonCancel}
       )::int AS installation_total,
       count(*) FILTER (
         WHERE normalize_call_type(h.call_type) = normalize_call_type('INSTALLATION CALL')
-          AND h.status_bucket IN ('solved', 'tech_solved')
+          AND ${accountSt} IN ('solved', 'tech_solved')
       )::int AS installation_done
     FROM calls_latest_hot h
     LEFT JOIN dim_offices d ON d.ncode = h.nofficeid
@@ -358,7 +373,7 @@ export async function queryBdMisCrmSummary(params: SummaryQueryParams): Promise<
     ${HOT_OFFICE_JOINS_SQL}
     WHERE h.logged_at >= $3::timestamptz
       AND h.logged_at <= $4::timestamptz
-      AND h.status_bucket IN ('open_unallocated', 'assigned')
+      AND ${hotOpenAsOfSql('h', '$4')}
       AND normalize_call_type(h.call_type) = normalize_call_type($2)
       ${accountAgingOfficeFilter.clause}
       ${SUMMARY_EXCLUDE_PRACTICE_OFFICE_SQL}
@@ -447,10 +462,11 @@ export async function queryBdMisCrmCallTraceRows(
   const officeFilter = buildOfficeFilter(params, 'h', 3);
   const callTypeFilter = buildCallTypeFilter(params, 'h', officeFilter.nextIdx);
   const values: unknown[] = [periodStart, periodEnd, ...officeFilter.values, ...callTypeFilter.values];
+  const st = bdMisStatus('$2');
   let statusClause = '';
   if (params.statusBuckets?.length) {
     values.push(params.statusBuckets);
-    statusClause = `AND h.status_bucket::text = ANY($${values.length}::text[])`;
+    statusClause = `AND ${st} = ANY($${values.length}::text[])`;
   }
 
   const rows = await prisma.$queryRawUnsafe<BdMisCrmCallTraceDbRow[]>(
@@ -477,7 +493,7 @@ export async function queryBdMisCrmCallTraceRows(
       h.vtrnno AS service_order,
       h.account AS client,
       h.status_label AS call_status,
-      h.status_bucket::text AS status_bucket,
+      ${st} AS status_bucket,
       h.ncancelreason,
       h.account,
       h.wco,
