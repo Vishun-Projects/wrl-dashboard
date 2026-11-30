@@ -469,7 +469,8 @@ export async function queryBdMisCrmCallTraceRows(
     statusClause = `AND ${st} = ANY($${values.length}::text[])`;
   }
 
-  const rows = await prisma.$queryRawUnsafe<BdMisCrmCallTraceDbRow[]>(
+  // Bulk timeout — open-calls digests time out at 120s under VPS load with $queryRawUnsafe.
+  const rows = await prisma.$queryRawUnsafeBulk<BdMisCrmCallTraceDbRow[]>(
     `
     SELECT
       ${BD_MIS_REGION_SQL} AS region,
