@@ -1,7 +1,7 @@
 import { withBulkReadClient } from '@/lib/read-model/db';
 import { responseForCsvStream, csvDownloadHeaders } from '@/lib/net/csv-gzip-response';
-import { escapeCsvCell } from '@/lib/utils/csv';
-import { formatUiDate } from '@/lib/dates/ui-date';
+import { escapeCsvCell, excelTextFormula } from '@/lib/utils/csv';
+import { formatExportDate } from '@/lib/utils/export-dates';
 import {
   buildCallPartsFilterSql,
   CALL_PARTS_CATEGORY,
@@ -100,6 +100,12 @@ function sapDocCell(docs: string | null, barcode: string | null): string | null 
   return `${docs} | SAP Barcode: ${barcode}`;
 }
 
+/** Keep call nos / barcodes / SAP docs as literal text in Excel. */
+function asText(value: unknown): string {
+  if (value == null || value === '') return '';
+  return excelTextFormula(String(value));
+}
+
 function visitYmd(value: string | Date | null | undefined): string | null {
   if (value == null || value === '') return null;
   if (value instanceof Date) {
@@ -111,12 +117,12 @@ function visitYmd(value: string | Date | null | undefined): string | null {
   return String(value).match(/^(\d{4}-\d{2}-\d{2})/)?.[1] ?? null;
 }
 
-function line(row: CsvDbRow, sap: SapDocPair): string {
+export function callPartToCsvLine(row: CsvDbRow, sap: SapDocPair): string {
   return [
-    row.call_no,
-    formatUiDate(row.call_logged_at),
-    row.visit_no,
-    formatUiDate(row.visit_at),
+    asText(row.call_no),
+    formatExportDate(row.call_logged_at),
+    asText(row.visit_no),
+    formatExportDate(row.visit_at),
     row.plant_name,
     row.branch_name,
     row.client_name,
@@ -124,33 +130,33 @@ function line(row: CsvDbRow, sap: SapDocPair): string {
     row.city,
     row.status_label,
     row.engineer_name,
-    row.model_code,
+    asText(row.model_code),
     row.machine_name,
-    row.barcode,
+    asText(row.barcode),
     row.part_category,
-    row.part_code,
-    sapDocCell(sap.sapDoc, sap.sapDocBarcode),
-    sap.sapDocPostingDate,
+    asText(row.part_code),
+    asText(sapDocCell(sap.sapDoc, sap.sapDocBarcode)),
+    formatExportDate(sap.sapDocPostingDate),
     row.part_name,
     row.qty,
-    row.new_barcode,
+    asText(row.new_barcode),
     daysDiffTechSolveCons(visitYmd(row.visit_at), sap.sapDocPostingDate),
-    sapDocCell(sap.sapDocDefective, sap.sapDocDefectiveBarcode),
-    sap.sapDocDefectivePostingDate,
+    asText(sapDocCell(sap.sapDocDefective, sap.sapDocDefectiveBarcode)),
+    formatExportDate(sap.sapDocDefectivePostingDate),
     sap.sapDocDefectiveQty,
-    sapDocCell(sap.sapDocDefectiveReceipt, sap.sapDocDefectiveReceiptBarcode),
-    sap.sapDocDefectiveReceiptPostingDate,
+    asText(sapDocCell(sap.sapDocDefectiveReceipt, sap.sapDocDefectiveReceiptBarcode)),
+    formatExportDate(sap.sapDocDefectiveReceiptPostingDate),
     sap.sapDocDefectiveReceiptQty,
-    row.old_barcode,
+    asText(row.old_barcode),
     row.remarks,
   ]
     .map((cell) => escapeCsvCell(cell))
     .join(',');
 }
 
-function orphanCsvLine(row: CallPartRow): string {
+export function orphanCallPartToCsvLine(row: CallPartRow): string {
   return [
-    row.callNo,
+    asText(row.callNo),
     null,
     null,
     null,
@@ -165,18 +171,18 @@ function orphanCsvLine(row: CallPartRow): string {
     null,
     null,
     null,
-    row.partCode,
-    sapDocCell(row.sapDoc, row.sapDocBarcode),
-    row.sapDocPostingDate,
+    asText(row.partCode),
+    asText(sapDocCell(row.sapDoc, row.sapDocBarcode)),
+    formatExportDate(row.sapDocPostingDate),
     row.partName,
     row.qty,
     null,
     null,
-    sapDocCell(row.sapDocDefective, row.sapDocDefectiveBarcode),
-    row.sapDocDefectivePostingDate,
+    asText(sapDocCell(row.sapDocDefective, row.sapDocDefectiveBarcode)),
+    formatExportDate(row.sapDocDefectivePostingDate),
     row.sapDocDefectiveQty,
-    sapDocCell(row.sapDocDefectiveReceipt, row.sapDocDefectiveReceiptBarcode),
-    row.sapDocDefectiveReceiptPostingDate,
+    asText(sapDocCell(row.sapDocDefectiveReceipt, row.sapDocDefectiveReceiptBarcode)),
+    formatExportDate(row.sapDocDefectiveReceiptPostingDate),
     row.sapDocDefectiveReceiptQty,
     null,
     null,
@@ -202,7 +208,7 @@ export function buildCallPartsCsvStream(filters: CallPartsFilters): Response {
           });
           if (data.rows.length) {
             controller.enqueue(
-              encoder.encode(`${data.rows.map(orphanCsvLine).join('\r\n')}\r\n`)
+              encoder.encode(`${data.rows.map(orphanCallPartToCsvLine).join('\r\n')}\r\n`)
             );
           }
           controller.close();
@@ -304,7 +310,7 @@ export function buildCallPartsCsvStream(filters: CallPartsFilters): Response {
                 if (filters.barcodeMismatch && !hasSapBarcodeMismatch(sap)) continue;
                 if (!matchesSapDocFilter(sap.sapDoc, filters.sapDoc)) continue;
                 if (!matchesSapDocFilter(sap.sapDocDefectiveReceipt, filters.sapDocReceipt)) continue;
-                lines.push(line(row, sap));
+                lines.push(callPartToCsvLine(row, sap));
               }
               if (lines.length > 0 && !enqueue(encoder.encode(`${lines.join('\r\n')}\r\n`))) break;
               exported += jsSapFilter ? lines.length : res.rows.length;
