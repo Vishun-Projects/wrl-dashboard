@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Install midnight CRM delta watchdog crons:
-#   00:30 IST — early alert after 00:15 mail window
-#   02:00 IST — second check after long sync
+# Install midnight CRM delta watchdog cron:
+#   02:00 IST — after midnight sync has had room to run (no 00:30 false alarm)
 #
 #   npm run mis-email:install-midnight-delta-watchdog:vps
 set -euo pipefail
@@ -65,14 +64,13 @@ wd_line="${code}/scripts/vps-hosting/midnight-crm-delta-watchdog.sh >> ${log_dir
 (
   crontab -l 2>/dev/null | grep -v 'midnight-crm-delta-watchdog.sh' | grep -v '^CRON_TZ=' || true
   echo "CRON_TZ=Asia/Kolkata"
-  echo "30 0 * * * MIDNIGHT_CRM_DELTA_WATCHDOG_TO=${alert_to} ${wd_line}"
   echo "0 2 * * * MIDNIGHT_CRM_DELTA_WATCHDOG_TO=${alert_to} ${wd_line}"
 ) | awk 'NF && !seen[$0]++' | crontab -
 
 echo "==> Crontab (midnight job + watchdog):"
 crontab -l | grep -E 'CRON_TZ|nightly-ytd|midnight-crm-delta' || true
-echo "==> Watchdog: 00:30 + 02:00 IST → ${alert_to} if broken"
+echo "==> Watchdog: 02:00 IST → ${alert_to} if broken"
 REMOTE
 
-echo "Installed. Watchdog at 00:30 and 02:00 IST → ${ALERT_TO}"
+echo "Installed. Watchdog at 02:00 IST → ${ALERT_TO}"
 echo "  ssh ${VPS_HOST} 'tail -n 40 ${INSTALL_BASE}/shared/logs/midnight-crm-delta-watchdog.log'"

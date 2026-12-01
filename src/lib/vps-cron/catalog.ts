@@ -76,7 +76,7 @@ export const VPS_CRON_CATALOG: readonly VpsCronJobDef[] = [
   {
     id: 'midnight_crm_delta_watchdog',
     label: 'Midnight sync/verify watchdog',
-    schedule: '00:30 + 02:00 IST daily (mail if verify SUCCESS marker missing)',
+    schedule: '02:00 IST daily (mail if verify SUCCESS marker missing)',
     script: 'midnight-crm-delta-watchdog.sh',
   },
   {

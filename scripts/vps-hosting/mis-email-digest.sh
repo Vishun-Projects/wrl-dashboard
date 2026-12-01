@@ -185,6 +185,9 @@ case ",${ALERT_TO}," in
 esac
 REQUIRE_VERIFY="${MIS_EMAIL_REQUIRE_MIDNIGHT_VERIFY:-true}"
 ALERT_SENT_FLAG="${LOG_DIR}/mis-email-blocked-alerted-${AS_OF}"
+# Don't spam "Morning MIS blocked" at 00:00 while midnight sync/verify is still running.
+BLOCKED_ALERT_AFTER_HOUR="${MIS_EMAIL_BLOCKED_ALERT_AFTER_HOUR:-2}"
+IST_HOUR=$((10#$(TZ=Asia/Kolkata date +%H)))
 
 STARTED_AT="$(TZ=Asia/Kolkata date -Iseconds)"
 write_digest_status true "starting"
@@ -192,6 +195,10 @@ write_digest_status true "starting"
 send_ops_alert() {
   local subject=$1
   local body=$2
+  if (( IST_HOUR < BLOCKED_ALERT_AFTER_HOUR )); then
+    echo "→ skip blocked alert until ${BLOCKED_ALERT_AFTER_HOUR}:00 IST (now ${IST_HOUR}h) — midnight sync window"
+    return 0
+  fi
   if [[ -f "$ALERT_SENT_FLAG" ]]; then
     echo "→ ops alert already sent for AS_OF=${AS_OF} — skip duplicate"
     return 0

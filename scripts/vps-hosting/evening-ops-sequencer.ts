@@ -333,7 +333,7 @@ async function collectInventory(code: string, today: string): Promise<Inventory>
     'SAP inbound mis@ | continuous (Postfix→Maildir) | extract every 15 min | live check below',
     'Midnight CRM delta | 00:15 IST (always) | configured ops | evening: log-check only',
     'Morning MIS watchdog | ~09:50 alert-on-fail | watchdog To | status only',
-    'Midnight CRM watchdog | 00:30 + 02:00 alert-on-fail | watchdog To | status only',
+    'Midnight CRM watchdog | 02:00 alert-on-fail | watchdog To | status only',
     'Sync-worker health | every 15 min on fail | ops alert To | status only',
     'Evening ops sequencer | 16:00 IST | ops only | this run',
   ];

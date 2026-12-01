@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Midnight CRM delta watchdog — alert if 00:00 sync / 00:15 report did not complete.
-# Runs twice: 00:30 IST (early catch after mail) + 02:00 IST (after long sync window).
+# Midnight CRM delta watchdog — alert if 00:00 sync / verify did not complete.
+# Runs once at 02:00 IST (gives midnight sync room; no 00:00/00:30 false alarm).
 #
 #   CRON_TZ=Asia/Kolkata
-#   30 0 * * * …/midnight-crm-delta-watchdog.sh >> …/midnight-crm-delta-watchdog.log
 #   0 2 * * * …/midnight-crm-delta-watchdog.sh >> …/midnight-crm-delta-watchdog.log
 #
 #   npm run mis-email:install-midnight-delta-watchdog:vps
@@ -46,8 +45,8 @@ elif [[ -f "${CODE}/.env.mis-email" ]]; then
 fi
 vps_cron_gate_allow midnight_crm_delta_watchdog || exit 0
 
-# If the midnight sync is still running, wait — do not false-alarm (esp. at 00:30).
-# At 02:00+ still running is normal for long catch-up; only SKIP. Evening-ops / MIS verify gate cover staleness.
+# If the midnight sync is still running, wait — do not false-alarm.
+# Still running at 02:00 is normal for long catch-up; only SKIP. Evening-ops / MIS verify gate cover staleness.
 LOCK="${INSTALL_ROOT}/logs/midnight-crm-delta.lock"
 if [[ ! -f "$LOCK" && -f "${INSTALL_ROOT}/shared/logs/midnight-crm-delta.lock" ]]; then
   LOCK="${INSTALL_ROOT}/shared/logs/midnight-crm-delta.lock"
@@ -84,7 +83,7 @@ CRM DBQUERY may be returning HTTP 405. Morning MIS will stay blocked until verif
       npx tsx "${CODE}/scripts/vps-hosting/send-vps-ops-alert.ts" || true
       exit 1
     fi
-    echo "[${STAMP}] SKIP — midnight sync still running (pid ${lock_pid}). 00:15 mail may still have been sent; will re-check at 02:00."
+    echo "[${STAMP}] SKIP — midnight sync still running (pid ${lock_pid}). Re-check next 02:00 IST run."
     exit 0
   fi
 fi
@@ -128,7 +127,7 @@ else
 fi
 
 if [[ "$ok" -eq 1 ]]; then
-  echo "[${STAMP}] OK — midnight CRM delta mail completed for ${TODAY} (00:15 complete marker)."
+  echo "[${STAMP}] OK — midnight CRM delta mail completed for ${TODAY} (complete marker)."
   exit 0
 fi
 
@@ -148,7 +147,7 @@ Log: ${LOG}
 Expected:
   00:00 IST — nightly-ytd-calls-export.sh (sync + verify)
   ≥07:30 IST — light SUCCESS/FAILED verify-marker mail (no Excel)
-Watchdog: this script at 00:30 and 02:00 IST (alert only if broken)
+Watchdog: this script at 02:00 IST (alert only if broken)
 
 Manual check:
   tail -n 200 ${LOG}
