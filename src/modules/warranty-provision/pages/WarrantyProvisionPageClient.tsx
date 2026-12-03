@@ -1120,28 +1120,16 @@ export default function WarrantyProvisionPageClient() {
 
   async function onUnitsFile(file: File | null) {
     if (!file) return;
-    const fd = new FormData();
-    fd.append('file', file);
     setUnitsImportStatus('Importing…');
     try {
-      const res = await fetch(`${API}?mode=units-import`, {
-        method: 'POST',
-        credentials: 'include',
-        body: fd,
-      });
-      const data = (await res.json()) as {
-        error?: string;
-        upserted?: number;
-        valid?: number;
-        errorCount?: number;
-      };
-      if (!res.ok) throw new Error(data.error || 'Import failed');
+      const { importWarrantyUnitsFile } = await import(
+        '@/modules/warranty-provision/units-upload-client'
+      );
+      const data = await importWarrantyUnitsFile(file, setUnitsImportStatus);
       setUnitsImportStatus(
-        `${(data.upserted ?? 0).toLocaleString('en-IN')} upserted · ${(data.errorCount ?? 0).toLocaleString('en-IN')} rejected`
+        `${data.upserted.toLocaleString('en-IN')} upserted · ${data.errorCount.toLocaleString('en-IN')} rejected`
       );
-      feedback.actionSuccess(
-        `Imported ${(data.upserted ?? 0).toLocaleString('en-IN')} units`
-      );
+      feedback.actionSuccess(`Imported ${data.upserted.toLocaleString('en-IN')} units`);
       cacheClearWarranty();
       void loadUnits();
       void loadSnap();

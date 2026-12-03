@@ -42,10 +42,27 @@ import {
 } from '@/modules/warranty-provision/server/claims';
 import {
   commitUnits,
+  isUnitCommitRow,
   parseUnitsWorkbook,
+  type UnitParseRow,
 } from '@/modules/warranty-provision/server/units-import';
 import { queryWarrantyRates } from '@/modules/warranty-provision/server/rates';
 import { queryWarrantyForecast } from '@/modules/warranty-provision/server/forecast';
+import { gunzipSync } from 'node:zlib';
+import { isGzipBuffer } from '@/modules/mis/client-import/services/upload-gzip';
+
+function inflateUpload(buffer: Buffer, contentEncoding: string | null): Buffer {
+  const encoding = (contentEncoding ?? '').trim().toLowerCase();
+  if (encoding !== 'gzip' && !isGzipBuffer(buffer)) return buffer;
+  try {
+    return gunzipSync(buffer);
+  } catch {
+    if (encoding === 'gzip') {
+      throw new Error('Upload claimed gzip encoding but could not be decompressed');
+    }
+    return buffer;
+  }
+}
 
 export const runtime = 'nodejs';
 export const maxDuration = 600;
@@ -341,9 +358,67 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(saved);
     }
 
-    // Parse + upsert in one shot (October-sized files — avoid JSON round-trip).
+    // Browser parses .xlsx and posts gzipped JSON batches (MIS client-import / spare-stock pattern).
+    if (mode === 'units-commit') {
+      let form: FormData;
+      try {
+        form = await req.formData();
+      } catch {
+        return NextResponse.json(
+          { error: 'Upload too large for the server. Rows are sent in small batches — retry.' },
+          { status: 413 }
+        );
+      }
+      const rowsPart = form.get('rows');
+      if (!(rowsPart instanceof Blob)) {
+        return NextResponse.json({ error: 'rows is required' }, { status: 400 });
+      }
+      const contentEncoding = String(form.get('contentEncoding') ?? '').trim() || null;
+      const raw = Buffer.from(await rowsPart.arrayBuffer());
+      const buffer = inflateUpload(raw, contentEncoding);
+      if (buffer.byteLength > 8 * 1024 * 1024) {
+        return NextResponse.json({ error: 'Row batch is too large' }, { status: 413 });
+      }
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(buffer.toString('utf8'));
+      } catch {
+        return NextResponse.json({ error: 'Invalid row batch JSON' }, { status: 400 });
+      }
+      if (!Array.isArray(parsedJson)) {
+        return NextResponse.json({ error: 'Row batch must be an array' }, { status: 400 });
+      }
+      if (parsedJson.length > 5_000) {
+        return NextResponse.json({ error: 'Row batch too many rows' }, { status: 413 });
+      }
+      const rows: UnitParseRow[] = [];
+      for (const item of parsedJson) {
+        if (!isUnitCommitRow(item)) {
+          return NextResponse.json({ error: 'Invalid unit row shape' }, { status: 400 });
+        }
+        if (!item.billingDocument || !item.serialNumber || !item.warrantyStart || item.days == null) {
+          return NextResponse.json({ error: 'Unit row missing required fields' }, { status: 400 });
+        }
+        rows.push(item);
+      }
+      const result = await commitUnits(rows);
+      return NextResponse.json(result);
+    }
+
+    // Legacy whole-file path (small files only — Vercel body cap ~4.5 MB).
     if (mode === 'units-import') {
-      const form = await req.formData();
+      let form: FormData;
+      try {
+        form = await req.formData();
+      } catch {
+        return NextResponse.json(
+          {
+            error:
+              'File too large for direct upload. Use the Units tab import (chunked) — it parses in the browser.',
+          },
+          { status: 413 }
+        );
+      }
       const file = form.get('file');
       if (!(file instanceof File)) {
         return NextResponse.json({ error: 'No file' }, { status: 400 });
