@@ -135,6 +135,10 @@ function tableClipboardPayload(root: HTMLElement): { plain: string; html: string
   table.querySelectorAll('tbody tr').forEach((tr) => {
     pushRow([...tr.querySelectorAll('td')]);
   });
+  // Grand Total / summary rows live in <tfoot>.
+  table.querySelectorAll('tfoot tr').forEach((tr) => {
+    pushRow([...tr.querySelectorAll('td')]);
+  });
   const plain = lines.join('\n');
   if (!plain) return null;
   return { plain, html: `<table>${rowsHtml.join('')}</table>` };
@@ -867,7 +871,9 @@ export default function WarrantyProvisionPageClient() {
         rowsHtml.push(`<tr>${ths.join('')}</tr>`);
       }
       for (let r = sel.rowLo; r <= sel.rowHi; r++) {
-        const tr = root.querySelector(`tbody tr[data-row-index="${r}"]`);
+        const tr =
+          root.querySelector(`tbody tr[data-row-index="${r}"]`) ??
+          root.querySelector(`tfoot tr[data-row-index="${r}"]`);
         if (!tr) continue;
         const cells: string[] = [];
         const tds: string[] = [];
