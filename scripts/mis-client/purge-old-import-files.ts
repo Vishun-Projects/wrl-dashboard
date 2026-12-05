@@ -1,6 +1,6 @@
 /**
- * Delete client-import upload files older than retention (default 7 days).
- * Keeps imported rows; download can reconstruct from raw if needed.
+ * Purge client-import upload files (disk + blob) AND import rows older than
+ * retention (default 7 days). Batch metadata / UI row_count stay.
  *
  *   npx tsx scripts/mis-client/purge-old-import-files.ts
  *   npx tsx scripts/mis-client/purge-old-import-files.ts --dry-run
@@ -36,8 +36,8 @@ async function main() {
       {
         ...result,
         note: dryRun
-          ? 'dry-run: no files deleted'
-          : 'purged stored upload files; import rows unchanged',
+          ? 'dry-run: no files/rows deleted'
+          : 'purged upload files + rows older than retention; recent batches kept',
       },
       null,
       2

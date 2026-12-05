@@ -5,6 +5,7 @@ import {
   sourceMismatchMessage,
 } from '@/modules/mis/client-import/services/detect-parse';
 import { normalizeClientRows } from '@/modules/mis/client-import/services/normalize';
+import { purgeExpiredImportStoredFiles } from '@/modules/mis/client-import/services/purge-old-files';
 import { storeImportBatch } from '@/modules/mis/client-import/services/store';
 import type { ImportResult } from '@/modules/mis/client-import/services/types';
 
@@ -75,6 +76,11 @@ export async function processClientMisUpload(params: {
   console.info(
     `[mis-client-import] process-total ${Date.now() - startedAt}ms batch=${stored.batchId} rows=${stored.rowCount}`
   );
+
+  // Rows + uploaded files older than 7 days only — does not touch recent batches.
+  void purgeExpiredImportStoredFiles().catch((err) => {
+    console.warn('[mis-client-import] post-import >7d purge failed:', err);
+  });
 
   return {
     ...stored,

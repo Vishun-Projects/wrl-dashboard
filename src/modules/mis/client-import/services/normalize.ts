@@ -1,6 +1,7 @@
 import { parseClientDate } from '@/modules/mis/client-import/services/parse-dates';
 import { shouldSkipCadburyImportRow } from '@/modules/mis/client-import/services/cadbury-filters';
 import { isKnownZone, normalizeClientRegion } from '@/modules/mis/client-import/services/region';
+import { slimImportRaw } from '@/modules/mis/client-import/services/slim-raw';
 import type {
   ImportRowError,
   MisClientSourceConfig,
@@ -158,7 +159,8 @@ export function normalizeClientRows(
       call_type: callType,
       is_part_pending: isPartPending(complaint, statusEntry.bucket),
       engineer_name: engineerName,
-      raw: rawRow,
+      // Full workbook stays on disk/blob for 7 days; raw is report fields only.
+      raw: slimImportRaw(rawRow),
     });
   });
 
