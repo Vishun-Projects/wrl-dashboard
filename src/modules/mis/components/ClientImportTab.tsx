@@ -32,20 +32,14 @@ export default function ClientImportTab({
 
   const loadSources = useCallback(async () => {
     try {
-      const [sourcesRes, metaRes] = await Promise.all([
-        axios.get<{ sources: Array<{ code: string; name: string }> }>(
-          '/api/mis-client-import/sources',
-          { withCredentials: true }
-        ),
-        axios.get<{ canUpload?: boolean }>('/api/mis-client-import/meta', {
-          withCredentials: true,
-        }),
-      ]);
+      // Light /sources only — canUpload comes from toolbar /meta (avoids duplicate heavy GET).
+      const sourcesRes = await axios.get<{ sources: Array<{ code: string; name: string }> }>(
+        '/api/mis-client-import/sources',
+        { withCredentials: true }
+      );
       setActiveSources(sourcesRes.data.sources ?? []);
-      setCanManageImports(Boolean(metaRes.data.canUpload));
     } catch {
       setActiveSources([]);
-      setCanManageImports(false);
     }
   }, []);
 
@@ -57,6 +51,10 @@ export default function ClientImportTab({
     saveMisSourceSelection(selection);
     onSourceSelectionChange(selection);
   };
+
+  const handleCapabilities = useCallback((caps: { canUpload: boolean; canDelete: boolean }) => {
+    setCanManageImports(caps.canUpload);
+  }, []);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-bg-soft/10 inner-scrollbar">
@@ -80,6 +78,7 @@ export default function ClientImportTab({
           dateScope={dateScope}
           metaRefreshKey={metaRefreshKey}
           onUploadSourceChange={onUploadSourceChange}
+          onCapabilities={handleCapabilities}
           onImportComplete={() => {
             onImportComplete();
             void loadSources();

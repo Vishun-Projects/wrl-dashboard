@@ -18,16 +18,22 @@ export async function GET(req: NextRequest) {
     const startDate = searchParams.get('startDate');
     const endDate = searchParams.get('endDate');
 
-    const sources = await listAllSourcesWithBatches();
+    // Batch list + date counts in parallel (counts used to block the whole /meta).
+    const sourcesPromise = listAllSourcesWithBatches();
+    const countsPromise =
+      startDate && endDate
+        ? countClientRowsInRangeBySource({
+            sourceCode: 'all',
+            startDate,
+            endDate,
+          })
+        : Promise.resolve(null);
+
+    const [sources, counts] = await Promise.all([sourcesPromise, countsPromise]);
     const stats = summarizeImportBatches(sources);
     let rowsInDateRange: number | null = null;
     const rowsInDateRangeBySource: Record<string, number> = {};
-    if (startDate && endDate) {
-      const counts = await countClientRowsInRangeBySource({
-        sourceCode: 'all',
-        startDate,
-        endDate,
-      });
+    if (counts) {
       rowsInDateRange = counts.total;
       for (const source of sources) {
         rowsInDateRangeBySource[source.sourceCode] =

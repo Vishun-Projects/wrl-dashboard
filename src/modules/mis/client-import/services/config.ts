@@ -1,4 +1,5 @@
 import { withAppClient } from '@/lib/read-model/db';
+import { isSnapshotImportSource } from '@/modules/mis/client-import/services/snapshot-sources';
 import type {
   MisClientFieldMapping,
   MisClientSource,
@@ -130,13 +131,67 @@ export async function listSourceBatches(sourceCode: string): Promise<BatchMeta[]
 
 /**
  * After a new completed upload: bump the new batch stats and peel active counts
- * off prior batches that lost keys — O(new rows), not O(all historical coke rows).
+ * off prior batches that lost keys.
+ * Snapshot sources (coke/cadbury): the new file replaces the prior snapshot, so
+ * prior active counts go to 0 — avoids O(new×history) DISTINCT ON peels.
  */
 export async function applyNewBatchRowStats(
   sourceId: string,
   newBatchId: string,
-  client: import('pg').PoolClient
+  client: import('pg').PoolClient,
+  opts?: { sourceCode?: string }
 ): Promise<void> {
+  const sourceCode = opts?.sourceCode?.toLowerCase() ?? '';
+  if (sourceCode && isSnapshotImportSource(sourceCode)) {
+    await client.query(
+      `
+      UPDATE mis_client_import_batches
+      SET active_row_count = 0
+      WHERE source_id = $1::uuid
+        AND status = 'completed'
+        AND batch_id <> $2::uuid
+        AND COALESCE(active_row_count, 0) <> 0
+      `,
+      [sourceId, newBatchId]
+    );
+    await client.query(
+      `
+      WITH new_keys AS (
+        SELECT call_key
+        FROM mis_client_import_rows
+        WHERE batch_id = $2::uuid
+      ),
+      prior_keys AS (
+        SELECT DISTINCT r.call_key
+        FROM mis_client_import_rows r
+        INNER JOIN mis_client_import_batches b ON b.batch_id = r.batch_id
+        WHERE r.source_id = $1::uuid
+          AND b.status = 'completed'
+          AND r.batch_id <> $2::uuid
+      ),
+      new_stats AS (
+        SELECT
+          (SELECT count(*)::int FROM new_keys) AS active_rows,
+          (
+            SELECT count(*)::int
+            FROM new_keys nk
+            WHERE NOT EXISTS (
+              SELECT 1 FROM prior_keys pk WHERE pk.call_key = nk.call_key
+            )
+          ) AS new_rows
+      )
+      UPDATE mis_client_import_batches b
+      SET
+        active_row_count = new_stats.active_rows,
+        new_row_count = new_stats.new_rows
+      FROM new_stats
+      WHERE b.batch_id = $2::uuid
+      `,
+      [sourceId, newBatchId]
+    );
+    return;
+  }
+
   await client.query(
     `
     WITH new_keys AS (
@@ -195,7 +250,6 @@ export async function applyNewBatchRowStats(
     [sourceId, newBatchId]
   );
 }
-
 /** Full window recompute (delete / repair). Prefer applyNewBatchRowStats on upload. */
 export async function recomputeBatchRowStatsForSource(
   sourceId: string,

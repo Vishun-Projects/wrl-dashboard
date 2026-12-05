@@ -189,11 +189,14 @@ async function postChunkWithRetry(params: {
   formData: FormData;
   accessToken?: string | null;
   external: boolean;
+  /** Finalize must not retry timeouts — server may still be inserting. */
+  retryTimeouts?: boolean;
 }): Promise<Record<string, unknown>> {
   const headers: Record<string, string> = {};
   if (params.external && params.accessToken) {
     headers.Authorization = `Bearer ${params.accessToken}`;
   }
+  const retryTimeouts = params.retryTimeouts !== false;
 
   let lastErr: unknown;
   for (let attempt = 0; attempt < MIS_UPLOAD_CHUNK_RETRIES; attempt++) {
@@ -208,6 +211,13 @@ async function postChunkWithRetry(params: {
       return res.data as Record<string, unknown>;
     } catch (err) {
       lastErr = err;
+      if (
+        !retryTimeouts &&
+        axios.isAxiosError(err) &&
+        (err.code === 'ECONNABORTED' || /timeout/i.test(err.message))
+      ) {
+        throw err;
+      }
       if (!isRetryableChunkError(err) || attempt === MIS_UPLOAD_CHUNK_RETRIES - 1) {
         throw err;
       }
@@ -383,6 +393,7 @@ async function postMisClientUploadChunked(params: {
     formData: finalizeData,
     accessToken: params.accessToken,
     external,
+    retryTimeouts: false,
   });
 
   clearMisUploadResumeState();

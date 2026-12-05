@@ -14,12 +14,17 @@ export async function processClientMisUpload(params: {
   buffer: Buffer;
   uploadedBy: string;
 }): Promise<ImportResult & { warnings: string[]; errors: { row: number; message: string }[] }> {
+  const startedAt = Date.now();
   const config = await loadSourceConfigByCode(params.sourceCode);
   if (!config) {
     throw new Error(`Unknown client source: ${params.sourceCode}`);
   }
 
+  const parseStartedAt = Date.now();
   const parsed = await parseImportFile(params.buffer, params.fileName, config);
+  console.info(
+    `[mis-client-import] parse ${Date.now() - parseStartedAt}ms rows=${parsed.rawRows.length} file=${params.fileName}`
+  );
   const parseWarnings = [...parsed.warnings];
 
   const mismatch = sourceMismatchMessage(parsed.sniffedSource, config.code);
@@ -38,7 +43,11 @@ export async function processClientMisUpload(params: {
     );
   }
 
+  const normalizeStartedAt = Date.now();
   const { rows, errors, warnings } = normalizeClientRows(config, parsed.rawRows);
+  console.info(
+    `[mis-client-import] normalize ${Date.now() - normalizeStartedAt}ms kept=${rows.length} errors=${errors.length}`
+  );
   const allWarnings = [...parseWarnings, ...warnings];
 
   if (rows.length === 0) {
@@ -62,6 +71,10 @@ export async function processClientMisUpload(params: {
     rows,
     errorCount: errors.length,
   });
+
+  console.info(
+    `[mis-client-import] process-total ${Date.now() - startedAt}ms batch=${stored.batchId} rows=${stored.rowCount}`
+  );
 
   return {
     ...stored,

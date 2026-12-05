@@ -577,31 +577,83 @@ export async function countClientRowsInRange(params: ClientAggregateParams): Pro
   });
 }
 
-/** Single dedupe pass grouped by source code (avoids N+1 counts on /meta). */
+/**
+ * /meta date-range counts. Snapshot sources (coke/cadbury) are unique per batch, so we
+ * count the latest batch only — no DISTINCT ON over retained history.
+ */
 export async function countClientRowsInRangeBySource(
   params: ClientAggregateParams
 ): Promise<{ total: number; bySource: Record<string, number> }> {
   const startDate = params.startDate ?? yearStart();
   const endDate = params.endDate ?? todayIst();
   const sourceCodes = resolveSourceFilter(params);
+  const bdMisSnapshotMode = params.bdMisSnapshotMode === true;
+
+  const cokeDateExpr = `(
+    CASE
+      WHEN s.code = 'coke' AND coalesce(trim(r.raw->>'Call Log Date'), '') ~ '^[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}$'
+        THEN to_date(trim(r.raw->>'Call Log Date'), 'DD/MM/YYYY')
+      WHEN s.code = 'coke' AND coalesce(trim(r.raw->>'VDate'), '') ~ '^[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}$'
+        THEN to_date(trim(r.raw->>'VDate'), 'DD/MM/YYYY')
+      ELSE (r.logged_at AT TIME ZONE 'Asia/Kolkata')::date
+    END
+  )`;
 
   return withBulkReadClient(async (client) => {
     const values: unknown[] = [startDate, endDate, [...SNAPSHOT_IMPORT_SOURCE_CODES]];
-    let sourceClause = '';
+    let sourceFilterSql = '';
     if (sourceCodes) {
       values.push(sourceCodes);
-      sourceClause = `AND s.code = ANY($${values.length}::text[])`;
+      sourceFilterSql = `AND s.code = ANY($${values.length}::text[])`;
     }
+
+    const snapshotDateFilter = bdMisSnapshotMode
+      ? ''
+      : `AND ${cokeDateExpr} >= $1::date AND ${cokeDateExpr} <= $2::date`;
 
     const res = await client.query<{ source_code: string; n: number }>(
       `
-      SELECT source_code, count(*)::int AS n
-      FROM (
-        ${buildDedupedRowsSql(sourceClause, 3, params.bdMisSnapshotMode === true, {
-          includeSourceCode: true,
-        }).trim()}
-      ) deduped
-      GROUP BY source_code
+      WITH latest_snapshot AS (
+        SELECT DISTINCT ON (b.source_id)
+          b.source_id,
+          b.batch_id
+        FROM mis_client_import_batches b
+        INNER JOIN mis_client_sources s ON s.id = b.source_id
+        WHERE b.status = 'completed'
+          AND s.code = ANY($3::text[])
+          ${sourceFilterSql}
+        ORDER BY b.source_id, b.created_at DESC
+      ),
+      snapshot_counts AS (
+        SELECT s.code AS source_code, count(*)::int AS n
+        FROM mis_client_import_rows r
+        INNER JOIN latest_snapshot lb ON lb.batch_id = r.batch_id
+        INNER JOIN mis_client_sources s ON s.id = r.source_id
+        WHERE 1=1
+          ${snapshotDateFilter}
+        GROUP BY s.code
+      ),
+      rolling_counts AS (
+        SELECT source_code, count(*)::int AS n
+        FROM (
+          SELECT DISTINCT ON (r.source_id, r.call_key)
+            s.code AS source_code
+          FROM mis_client_import_rows r
+          INNER JOIN mis_client_import_batches b ON b.batch_id = r.batch_id
+          INNER JOIN mis_client_sources s ON s.id = r.source_id
+          WHERE b.status = 'completed'
+            AND r.source_id IS NOT NULL
+            AND s.code <> ALL($3::text[])
+            ${sourceFilterSql}
+            AND ${cokeDateExpr} >= $1::date
+            AND ${cokeDateExpr} <= $2::date
+          ORDER BY r.source_id, r.call_key, b.created_at DESC
+        ) deduped
+        GROUP BY source_code
+      )
+      SELECT source_code, n FROM snapshot_counts
+      UNION ALL
+      SELECT source_code, n FROM rolling_counts
       `,
       values
     );

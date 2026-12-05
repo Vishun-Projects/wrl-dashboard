@@ -36,17 +36,24 @@ function buildStateLookup(
   return map;
 }
 
-function getMappedValue(
-  rawRow: Record<string, string>,
-  config: MisClientSourceConfig,
-  crmField: string
-): string {
+function buildFieldLookup(config: MisClientSourceConfig): Map<string, string> {
+  const map = new Map<string, string>();
   for (const mapping of config.fieldMappings) {
-    if (mapping.crm_field === crmField) {
-      return rawRow[mapping.client_column] ?? '';
+    if (!map.has(mapping.crm_field)) {
+      map.set(mapping.crm_field, mapping.client_column);
     }
   }
-  return '';
+  return map;
+}
+
+function getMappedValue(
+  rawRow: Record<string, string>,
+  fieldLookup: Map<string, string>,
+  crmField: string
+): string {
+  const column = fieldLookup.get(crmField);
+  if (!column) return '';
+  return rawRow[column] ?? '';
 }
 
 /** Read a value from raw import row when not covered by field mappings. */
@@ -76,6 +83,7 @@ export function normalizeClientRows(
 ): { rows: NormalizedClientRow[]; errors: ImportRowError[]; warnings: string[] } {
   const statusLookup = buildStatusLookup(config);
   const stateLookup = buildStateLookup(config);
+  const fieldLookup = buildFieldLookup(config);
   const rows: NormalizedClientRow[] = [];
   const errors: ImportRowError[] = [];
   const warnings: string[] = [];
@@ -96,7 +104,7 @@ export function normalizeClientRows(
       return;
     }
 
-    const statusRaw = getMappedValue(rawRow, config, 'status_label').trim();
+    const statusRaw = getMappedValue(rawRow, fieldLookup, 'status_label').trim();
     const statusEntry = statusLookup.get(normalizeStatusKey(statusRaw));
     if (!statusEntry) {
       unknownStatuses.add(statusRaw || '(empty)');
@@ -104,16 +112,16 @@ export function normalizeClientRows(
       return;
     }
 
-    const loggedAt = parseClientDate(getMappedValue(rawRow, config, 'logged_at'));
-    const solvedAt = parseClientDate(getMappedValue(rawRow, config, 'solved_at'));
+    const loggedAt = parseClientDate(getMappedValue(rawRow, fieldLookup, 'logged_at'));
+    const solvedAt = parseClientDate(getMappedValue(rawRow, fieldLookup, 'solved_at'));
     const stateRaw =
-      getMappedValue(rawRow, config, 'state').trim() ||
+      getMappedValue(rawRow, fieldLookup, 'state').trim() ||
       pickRawColumn(rawRow, STATE_SOURCE_COLUMNS) ||
       null;
     const stateKey = stateRaw?.toLowerCase() ?? '';
     const stateInfo = stateLookup.get(stateKey);
 
-    let region = normalizeClientRegion(getMappedValue(rawRow, config, 'region'));
+    let region = normalizeClientRegion(getMappedValue(rawRow, fieldLookup, 'region'));
     if (!isKnownZone(region)) {
       for (const column of ZONE_SOURCE_COLUMNS) {
         const candidate = normalizeClientRegion(rawRow[column]);
@@ -130,12 +138,12 @@ export function normalizeClientRows(
     }
 
     const branchLabel =
-      getMappedValue(rawRow, config, 'branch_name').trim() ||
-      getMappedValue(rawRow, config, 'city').trim() ||
+      getMappedValue(rawRow, fieldLookup, 'branch_name').trim() ||
+      getMappedValue(rawRow, fieldLookup, 'city').trim() ||
       null;
-    const complaint = getMappedValue(rawRow, config, 'complaint').trim() || null;
-    const callType = getMappedValue(rawRow, config, 'call_type').trim() || 'BREAKDOWN';
-    const engineerName = getMappedValue(rawRow, config, 'engineer_name').trim() || null;
+    const complaint = getMappedValue(rawRow, fieldLookup, 'complaint').trim() || null;
+    const callType = getMappedValue(rawRow, fieldLookup, 'call_type').trim() || 'BREAKDOWN';
+    const engineerName = getMappedValue(rawRow, fieldLookup, 'engineer_name').trim() || null;
 
     rows.push({
       call_key: callKey,

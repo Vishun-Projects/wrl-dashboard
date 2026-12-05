@@ -62,6 +62,8 @@ type Props = {
   metaRefreshKey?: number;
   onUploadSourceChange: (code: string) => void;
   onImportComplete: () => void;
+  /** Avoid a second /meta round-trip from the parent for canUpload. */
+  onCapabilities?: (caps: { canUpload: boolean; canDelete: boolean }) => void;
 };
 
 function batchStatus(batch: BatchMeta): { label: string; className: string } {
@@ -108,6 +110,7 @@ export default function MisClientImportToolbar({
   metaRefreshKey = 0,
   onUploadSourceChange,
   onImportComplete,
+  onCapabilities,
 }: Props) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [sources, setSources] = useState<SourceMeta[]>([]);
@@ -142,14 +145,17 @@ export default function MisClientImportToolbar({
         withCredentials: true,
         params,
       });
+      const nextCanUpload = Boolean(res.data.canUpload);
+      const nextCanDelete = Boolean(res.data.canDelete);
       setSources(res.data.sources ?? []);
       setStats(res.data.stats ?? null);
-      setCanUpload(Boolean(res.data.canUpload));
-      setCanDelete(Boolean(res.data.canDelete));
+      setCanUpload(nextCanUpload);
+      setCanDelete(nextCanDelete);
       setRowsInDateRange(
         res.data.rowsInDateRange != null ? Number(res.data.rowsInDateRange) : null
       );
       setRowsInDateRangeBySource(res.data.rowsInDateRangeBySource ?? {});
+      onCapabilities?.({ canUpload: nextCanUpload, canDelete: nextCanDelete });
     } catch {
       setSources([]);
       setStats(null);
@@ -157,10 +163,11 @@ export default function MisClientImportToolbar({
       setCanDelete(false);
       setRowsInDateRange(null);
       setRowsInDateRangeBySource({});
+      onCapabilities?.({ canUpload: false, canDelete: false });
     } finally {
       setLoadingMeta(false);
     }
-  }, [dateScope?.startDate, dateScope?.endDate]);
+  }, [dateScope?.startDate, dateScope?.endDate, onCapabilities]);
 
   useEffect(() => {
     void loadMeta();

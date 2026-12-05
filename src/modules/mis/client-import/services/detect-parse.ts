@@ -109,7 +109,13 @@ export function findHeaderRowIndex(matrix: SheetMatrix, preferredSource: string)
 }
 
 export function readSpreadsheetMatrix(buffer: Buffer): SheetMatrix {
-  const workbook = XLSX.read(buffer, { type: 'buffer', cellDates: true });
+  // dense + first sheet only: cuts SheetJS memory/CPU on large Coke/Cadbury workbooks
+  const workbook = XLSX.read(buffer, {
+    type: 'buffer',
+    cellDates: true,
+    dense: true,
+    sheets: [0],
+  });
   const sheetName = workbook.SheetNames[0];
   if (!sheetName) return [];
   const sheet = workbook.Sheets[sheetName];
